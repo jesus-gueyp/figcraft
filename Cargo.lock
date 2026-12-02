@@ -9025,6 +9025,10 @@ dependencies = [
 ]
 
 [[patch.unused]]
+name = "krilla"
+version = "0.8.2"
+
+[[patch.unused]]
 name = "egui_demo_lib"
 version = "0.37.0"
 source = "git+https://github.com/storytold/egui.git?rev=6121fec2a54fbbb50246b27a59cfcb818e6921f9#6121fec2a54fbbb50246b27a59cfcb818e6921f9"
@@ -9043,7 +9047,3 @@ source = "git+https://github.com/storytold/egui.git?rev=6121fec2a54fbbb50246b27a
 name = "egui_system_font_provider"
 version = "0.37.0"
 source = "git+https://github.com/storytold/egui.git?rev=6121fec2a54fbbb50246b27a59cfcb818e6921f9#6121fec2a54fbbb50246b27a59cfcb818e6921f9"
-
-[[patch.unused]]
-name = "krilla"
-version = "0.8.2"
