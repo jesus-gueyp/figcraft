@@ -498,3 +498,22 @@ fn an_empty_effect_or_grid_style_and_explicit_clears_stay_empty() {
         assert_eq!(cleared.styles.grid, kept.styles.grid);
     }
 }
+
+/// Working out the factor an instance writes reaches into its main's instances, one main at a
+/// time: a long chain of mains each scaling the next still exports, without running the stack out.
+#[test]
+fn a_long_chain_of_scaled_mains_exports() {
+    const N: u64 = 70;
+    let mut nodes = page();
+    for i in 0..N {
+        let id = 10 + 2 * i;
+        nodes.push(node(id, Some((1, "!")), "SYMBOL", &format!("Main {i}"), vec![("size", xy(64.0, 64.0)), ("transform", at(0.0, 0.0))]));
+        if i + 1 < N {
+            nodes.push(instance(id + 1, (id, "!"), &format!("Slot {i}"), id + 2, (32.0, 32.0), Some(0.5), vec![]));
+        }
+    }
+    let doc = import_nodes(nodes);
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(!bytes.is_empty());
+    assert!(warnings.iter().any(|w| w.contains("nested through more than 64 scaled mains")), "{warnings:?}");
+}

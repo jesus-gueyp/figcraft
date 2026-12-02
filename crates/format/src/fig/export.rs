@@ -463,6 +463,8 @@ struct Exporter<'d> {
     keep_text_links: bool,
     /// Instance → the scale factor it was written with.
     factors: BTreeMap<NodeId, f64>,
+    /// How many [`Exporter::written_factor`] calls are open (bounded by `MAX_FACTOR_DEPTH`).
+    factor_depth: usize,
     warnings: Vec<String>,
 }
 
@@ -508,6 +510,7 @@ impl<'d> Exporter<'d> {
             mode_ids: BTreeMap::new(),
             keep_text_links: false,
             factors: BTreeMap::new(),
+            factor_depth: 0,
             warnings: Vec::new(),
         }
     }

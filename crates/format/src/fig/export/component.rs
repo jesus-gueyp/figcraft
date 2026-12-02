@@ -7,6 +7,9 @@ use super::{
 };
 use super::{MAX_SCALE_FACTOR, MIN_SCALE_FACTOR};
 
+/// How deep working out the factors of nested mains may go (each level a call on the stack).
+const MAX_FACTOR_DEPTH: usize = 64;
+
 /// A changed effect/grid style, the list the layer shows (`current`) and the list the style gives.
 struct ListStyleOverride {
     link: &'static str,
@@ -178,8 +181,15 @@ impl<'d> Exporter<'d> {
         if let Some(n) = doc.node(id)
             && matches!(n.kind, NodeKind::Instance { .. })
         {
+            // Each main whose factor is still unknown nests one call deeper.
+            if self.factor_depth >= MAX_FACTOR_DEPTH {
+                self.warn("instances nested through more than 64 scaled mains were written at their main's scale");
+                return 1.0;
+            }
+            self.factor_depth += 1;
             let mut scratch = Vec::new();
             self.layer(n, n.parent.and_then(|p| doc.node(p)), &mut scratch, false);
+            self.factor_depth -= 1;
         }
         self.factors.get(&id).copied().unwrap_or(1.0)
     }
