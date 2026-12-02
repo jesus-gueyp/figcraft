@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::color::PaintKind;
 use figcraft_doc::{
-    ALL_SCOPES, CODE_PLATFORMS, Collection, Mode, Node, NodeKind, Variable, VariableType, VariableValue, Variables, normalize_scopes,
+    ALL_SCOPES, CODE_PLATFORMS, Collection, Mode, Node, NodeKind, TextData, Variable, VariableType, VariableValue, Variables, normalize_scopes,
 };
 use serde_json::{Map, Value, json};
 
@@ -60,12 +60,31 @@ pub(super) fn value(kind: VariableType, v: &Value) -> Option<VariableValue> {
     if let Some(a) = alias(v) {
         return Some(VariableValue::Alias(clip_str(a).to_string()));
     }
+    if text(v, "type") == Some("EXPRESSION") {
+        return if kind == VariableType::Color { composed(v) } else { None };
+    }
     Some(match kind {
         VariableType::Color => VariableValue::Color(color(v)?),
         VariableType::Number => VariableValue::Number(v.as_f64().filter(|x| x.is_finite())?.clamp(-1e9, 1e9)),
         VariableType::String => VariableValue::String(v.as_str()?.chars().take(MAX_STRING).collect()),
         VariableType::Boolean => VariableValue::Boolean(v.as_bool()?),
     })
+}
+
+/// A `COMPOSE_COLOR(variable, percent)` expression (a colour variable at an opacity, as the `.fig`
+/// reader writes it) as [`VariableValue::ColorAlpha`]. Other expressions have no value here.
+fn composed(v: &Value) -> Option<VariableValue> {
+    let e = v.get("value")?;
+    if text(e, "expressionFunction") != Some("COMPOSE_COLOR") {
+        return None;
+    }
+    let [source, percent] = e.get("expressionArguments")?.as_array()?.as_slice() else { return None };
+    let variable = alias(source.get("value")?)?;
+    if text(percent, "type") != Some("FLOAT") {
+        return None;
+    }
+    let percent = percent.get("value")?.as_f64().filter(|x| x.is_finite())?;
+    Some(VariableValue::ColorAlpha { variable: clip_str(variable).to_string(), opacity: (percent / 100.0).clamp(0.0, 1.0) as f32 })
 }
 
 /// `collections` of `vars` (with their variables) as a local variables response, which
@@ -275,7 +294,7 @@ impl Ctx<'_> {
                 found.iter().map(|v| (v.id.clone(), v.kind)).chain(self.var_kinds.iter().map(|(k, t)| (k.clone(), *t))).collect();
             let bad: BTreeSet<String> = found
                 .iter()
-                .filter(|v| v.values.values().any(|x| matches!(x, VariableValue::Alias(t) if kinds.get(t) != Some(&v.kind))))
+                .filter(|v| v.values.values().any(|x| matches!(x, VariableValue::Alias(t) | VariableValue::ColorAlpha { variable: t, .. } if kinds.get(t) != Some(&v.kind))))
                 .map(|v| v.id.clone())
                 .collect();
             if bad.is_empty() {
@@ -283,7 +302,7 @@ impl Ctx<'_> {
             }
             dropped = true;
             for v in found.iter_mut().filter(|v| bad.contains(&v.id)) {
-                v.values.retain(|_, x| !matches!(x, VariableValue::Alias(t) if kinds.get(t) != Some(&v.kind)));
+                v.values.retain(|_, x| !matches!(x, VariableValue::Alias(t) | VariableValue::ColorAlpha { variable: t, .. } if kinds.get(t) != Some(&v.kind)));
             }
             found.retain(|v| !v.values.is_empty());
         }
@@ -377,6 +396,9 @@ impl Ctx<'_> {
                 }
             }
         }
+        if let NodeKind::Text(td) = &n.kind {
+            run_bindings(td, j, &mut found, &mut skipped);
+        }
         skipped.retain(|k| !bound_by_items(k, j, &found));
         for k in skipped {
             self.warn(format!("variables bound to `{}` are not supported and were skipped", clip_str(k)));
@@ -401,6 +423,50 @@ impl Ctx<'_> {
             }
         }
         n.var_modes.extend(self.modes(j));
+    }
+}
+
+/// The colour bindings of the characters' own fills (`styleOverrideTable` entries' paints), keyed
+/// `runs/<start>-<end>/fills/<i>/color` by the run (char indices) that holds the paint: a run's
+/// range names it, so an edit that moves or splits the run finds no run there any more. A run the
+/// import merged from entries binding a paint differently keeps that paint's colour unbound.
+fn run_bindings<'j>(td: &TextData, j: &'j Value, found: &mut Vec<(String, &'j str)>, skipped: &mut BTreeSet<&str>) {
+    let Some(table) = j.get("styleOverrideTable").and_then(Value::as_object) else { return };
+    let Some(ids) = j.get("characterStyleOverrides").and_then(Value::as_array) else { return };
+    if td.runs.is_empty() {
+        return;
+    }
+    // The override id of each char (ids count UTF-16 units).
+    let mut per_char: Vec<u64> = Vec::with_capacity(td.char_count());
+    let mut unit = 0usize;
+    for ch in td.characters.chars() {
+        per_char.push(ids.get(unit).and_then(Value::as_u64).unwrap_or(0));
+        unit += ch.len_utf16();
+    }
+    for run in &td.runs {
+        let Some(ours) = run.style.fills.as_deref() else { continue };
+        let entries: BTreeSet<u64> = per_char.get(run.start..run.end).unwrap_or_default().iter().copied().collect();
+        let paints: Vec<&[Value]> = entries.iter().map(|id| table.get(&id.to_string()).map_or(&[][..], |e| list(e, "fills"))).collect();
+        let Some(first) = paints.first() else { continue };
+        // Paints that didn't import shift the ones after them: indices only mean something when
+        // every paint came across.
+        if paints.iter().any(|p| p.len() != ours.len()) {
+            continue;
+        }
+        for (i, p) in first.iter().enumerate() {
+            fn color(p: &[Value], i: usize) -> Option<&str> {
+                p.get(i).and_then(|x| x.get("boundVariables")).and_then(|b| b.get("color")).and_then(alias)
+            }
+            if list(p, "gradientStops").iter().any(|s| s.get("boundVariables").is_some()) {
+                skipped.insert("textRangeFills");
+            }
+            let Some(var) = color(first, i) else { continue };
+            if paints.iter().any(|p| color(p, i) != Some(var)) || ours.get(i).and_then(|o| o.solid_color()).is_none() {
+                skipped.insert("textRangeFills");
+                continue;
+            }
+            found.push((format!("runs/{}-{}/fills/{i}/color", run.start, run.end), var));
+        }
     }
 }
 
@@ -481,13 +547,16 @@ fn node_binding<'v>(k: &str, v: &'v Value, n: &Node, out: &mut Vec<(String, &'v 
 /// names was read for one of them.
 fn bound_by_items(k: &str, j: &Value, found: &[(String, &str)]) -> bool {
     let (one, each) = match k {
-        "fills" | "textRangeFills" => ("fill", "fills/"),
+        "fills" => ("fill", "fills/"),
+        // Per-range fills bind the layer's fill or the characters' own.
+        "textRangeFills" => ("fill", "runs/"),
         "strokes" => ("stroke", "strokes/"),
         "effects" => ("", "effects/"),
         _ => return false,
     };
     let Some(list) = j.get("boundVariables").and_then(|b| b.get(k)) else { return false };
-    aliases(list).iter().all(|a| found.iter().any(|(f, x)| x == a && (f == one || f.starts_with(each))))
+    let by = |f: &str| f == one || f.starts_with(each) || (k == "textRangeFills" && f.starts_with("fills/"));
+    aliases(list).iter().all(|a| found.iter().any(|(f, x)| x == a && by(f)))
 }
 
 /// Every variable an alias, or a list of them (nested), names.

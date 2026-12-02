@@ -193,3 +193,253 @@ fn open_and_import_rest_json() {
     assert!(crate::components::mirror_issues(doc).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A main component saved in the Dark mode (its paints cache the Dark alphas) and an instance of it
+/// in a frame on Light: glass is white at 7.5% in Dark and grey at 50% in Light, the shadow black
+/// at 60% in Dark and navy at 12% in Light, the corner radius 4 in Dark and 12 in Light.
+fn modes_kit() -> Value {
+    const COLL: &str = "VariableCollectionId:1:1";
+    const GLASS: &str = "VariableID:1:10";
+    const SHADOW: &str = "VariableID:1:11";
+    const RADIUS: &str = "VariableID:1:12";
+    const GHOST: &str = "VariableID:1:13";
+    let at = |x: f64, y: f64| json!([[1, 0, x], [0, 1, y]]);
+    let rgba = |r: f64, g: f64, b: f64, a: f64| json!({"r": r, "g": g, "b": b, "a": a});
+    let glass = |id: &str, name: &str, opacity: f64| {
+        let corner = json!({"type": "VARIABLE_ALIAS", "id": RADIUS});
+        json!({"id": id, "name": name, "type": "RECTANGLE", "relativeTransform": at(0.0, 0.0), "size": {"x": 20, "y": 20}, "cornerRadius": 4,
+               "strokes": [{"type": "SOLID", "color": rgba(0.0, 0.0, 0.0, 1.0)}], "strokeWeight": 4,
+               "boundVariables": {"topLeftRadius": corner, "topRightRadius": corner, "bottomLeftRadius": corner, "bottomRightRadius": corner,
+                                  "strokeWeight": corner},
+               "fills": [{"type": "SOLID", "color": rgba(1.0, 1.0, 1.0, 1.0), "opacity": opacity,
+                          "boundVariables": {"color": {"type": "VARIABLE_ALIAS", "id": GLASS}}}],
+               "effects": [{"type": "DROP_SHADOW", "color": rgba(0.0, 0.0, 0.0, 0.6), "offset": {"x": 0, "y": 4}, "radius": 8, "visible": true,
+                            "boundVariables": {"color": {"type": "VARIABLE_ALIAS", "id": SHADOW}}}]})
+    };
+    // The cached Dark alpha alone, and 60% of its own on it.
+    // Ghost is clear in Dark and opaque in Light: its cached opacity is 0.
+    let ghost = |id: String| {
+        json!({"id": id, "name": "Ghost", "type": "RECTANGLE", "relativeTransform": at(0.0, 0.0), "size": {"x": 20, "y": 20},
+               "fills": [{"type": "SOLID", "color": rgba(0.0, 0.0, 0.0, 1.0), "opacity": 0, "boundVariables": {"color": {"type": "VARIABLE_ALIAS", "id": GHOST}}}]})
+    };
+    let layers = |prefix: &str| {
+        json!([glass(&format!("{prefix}5:2"), "Cached", 0.075), glass(&format!("{prefix}5:3"), "Own", 0.045), ghost(format!("{prefix}5:4"))])
+    };
+    json!({"name": "Modes", "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+        {"id": "0:1", "name": "Page", "type": "CANVAS", "children": [
+            {"id": "5:1", "name": "Card", "type": "COMPONENT", "relativeTransform": at(0.0, 0.0), "size": {"x": 40, "y": 40}, "children": layers("")},
+            {"id": "6:1", "name": "Light", "type": "FRAME", "relativeTransform": at(100.0, 0.0), "size": {"x": 60, "y": 60},
+             "explicitVariableModes": {COLL: "1:1"}, "children": [
+                {"id": "6:2", "name": "Card", "type": "INSTANCE", "componentId": "5:1", "relativeTransform": at(0.0, 0.0), "size": {"x": 40, "y": 40},
+                 "children": layers("I6:2;")}
+            ]}
+        ]}
+    ]}, "components": {"5:1": {"key": "k", "name": "Card", "description": ""}}, "styles": {},
+    "meta": {
+        "variableCollections": {COLL: {"id": COLL, "name": "Theme", "key": "c", "defaultModeId": "1:0", "remote": false, "hiddenFromPublishing": false,
+            "variableIds": [GLASS, SHADOW, RADIUS, GHOST], "modes": [{"modeId": "1:0", "name": "Dark"}, {"modeId": "1:1", "name": "Light"}]}},
+        "variables": {
+            GLASS: {"id": GLASS, "name": "glass", "variableCollectionId": COLL, "resolvedType": "COLOR",
+                    "valuesByMode": {"1:0": rgba(1.0, 1.0, 1.0, 0.075), "1:1": rgba(0.9, 0.9, 0.9, 0.5)}},
+            SHADOW: {"id": SHADOW, "name": "shadow", "variableCollectionId": COLL, "resolvedType": "COLOR",
+                     "valuesByMode": {"1:0": rgba(0.0, 0.0, 0.0, 0.6), "1:1": rgba(0.1, 0.1, 0.2, 0.12)}},
+            RADIUS: {"id": RADIUS, "name": "radius", "variableCollectionId": COLL, "resolvedType": "FLOAT", "valuesByMode": {"1:0": 4, "1:1": 12}},
+            GHOST: {"id": GHOST, "name": "ghost", "variableCollectionId": COLL, "resolvedType": "COLOR",
+                    "valuesByMode": {"1:0": rgba(0.0, 0.0, 0.0, 0.0), "1:1": rgba(1.0, 1.0, 1.0, 1.0)}}
+        }
+    }})
+}
+
+#[test]
+fn an_instance_in_another_mode_shows_that_modes_paints_and_effects() {
+    let bytes = serde_json::to_vec(&modes_kit()).unwrap();
+    let (doc, _) = load_bytes(&bytes, "modes.json").unwrap();
+    let alpha = |n: &Node| n.fills[0].solid_color().unwrap().a;
+    let shadow = |n: &Node| match &n.effects[0].kind {
+        figcraft_doc::EffectKind::DropShadow(s) => s.color,
+        other => panic!("{other:?}"),
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 2e-3;
+    let named = |name: &str, inside_instance: bool| {
+        doc.nodes().find(|n| n.name == name && n.source.is_some() == inside_instance).unwrap_or_else(|| panic!("{name}"))
+    };
+    // The main shows Dark, as saved.
+    assert!(near(alpha(named("Cached", false)), 0.075), "{}", alpha(named("Cached", false)));
+    assert!(near(alpha(named("Own", false)), 0.045));
+    assert!(near(shadow(named("Cached", false)).a, 0.6));
+    // The instance shows Light: the variable's alpha, times the opacity of its own.
+    let cached = named("Cached", true);
+    assert!(near(alpha(cached), 0.5), "{}", alpha(cached));
+    assert!(near(alpha(named("Own", true)), 0.3), "{}", alpha(named("Own", true)));
+    let c = shadow(cached);
+    assert!(near(c.a, 0.12) && near(c.b, 0.2), "{c:?}");
+    assert_eq!(named("Cached", false).corners.radii, [4.0; 4]);
+    assert_eq!(cached.corners.radii, [12.0; 4]);
+    // A bound stroke weight follows the mode too.
+    assert_eq!(named("Cached", false).stroke.weight, 4.0);
+    assert_eq!(cached.stroke.weight, 12.0);
+    assert!(near(alpha(named("Ghost", false)), 0.0));
+    assert!(near(alpha(named("Ghost", true)), 1.0), "{}", alpha(named("Ghost", true)));
+}
+
+/// A main saved in the Dark mode with a price whose characters carry their own fills, bound to
+/// variables (`$` in the ink, the digits in a translucent glass), and an instance of it in a frame
+/// on Light: ink is near black in Dark and near white in Light, glass white at 7.5% in Dark and grey
+/// at 50% in Light.
+fn run_modes_kit() -> Value {
+    const COLL: &str = "VariableCollectionId:1:1";
+    const INK: &str = "VariableID:1:20";
+    const GLASS: &str = "VariableID:1:21";
+    let at = |x: f64, y: f64| json!([[1, 0, x], [0, 1, y]]);
+    let rgba = |r: f64, g: f64, b: f64, a: f64| json!({"r": r, "g": g, "b": b, "a": a});
+    let bound = |var: &str| json!({"color": {"type": "VARIABLE_ALIAS", "id": var}});
+    let price = |id: String| {
+        json!({"id": id, "name": "Price", "type": "TEXT", "relativeTransform": at(0.0, 0.0), "size": {"x": 60, "y": 20}, "characters": "$85.00",
+               "style": {"fontFamily": "Inter", "fontSize": 14},
+               "fills": [{"type": "SOLID", "color": rgba(0.04, 0.04, 0.04, 1.0), "boundVariables": bound(INK)}],
+               "characterStyleOverrides": [1, 2, 2, 2, 2, 2],
+               "styleOverrideTable": {
+                   "1": {"fills": [{"type": "SOLID", "color": rgba(0.04, 0.04, 0.04, 1.0), "boundVariables": bound(INK)}]},
+                   "2": {"fills": [{"type": "SOLID", "color": rgba(1.0, 1.0, 1.0, 1.0), "opacity": 0.075, "boundVariables": bound(GLASS)}]}
+               }})
+    };
+    json!({"name": "Run modes", "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+        {"id": "0:1", "name": "Page", "type": "CANVAS", "children": [
+            {"id": "5:1", "name": "Card", "type": "COMPONENT", "relativeTransform": at(0.0, 0.0), "size": {"x": 60, "y": 20},
+             "children": [price("5:2".into())]},
+            {"id": "6:1", "name": "Light", "type": "FRAME", "relativeTransform": at(100.0, 0.0), "size": {"x": 80, "y": 40},
+             "explicitVariableModes": {COLL: "1:1"}, "children": [
+                {"id": "6:2", "name": "Card", "type": "INSTANCE", "componentId": "5:1", "relativeTransform": at(0.0, 0.0), "size": {"x": 60, "y": 20},
+                 "children": [price("I6:2;5:2".into())]}
+            ]}
+        ]}
+    ]}, "components": {"5:1": {"key": "k", "name": "Card", "description": ""}}, "styles": {},
+    "meta": {
+        "variableCollections": {COLL: {"id": COLL, "name": "Theme", "key": "c", "defaultModeId": "1:0", "remote": false, "hiddenFromPublishing": false,
+            "variableIds": [INK, GLASS], "modes": [{"modeId": "1:0", "name": "Dark"}, {"modeId": "1:1", "name": "Light"}]}},
+        "variables": {
+            INK: {"id": INK, "name": "ink", "variableCollectionId": COLL, "resolvedType": "COLOR",
+                  "valuesByMode": {"1:0": rgba(0.04, 0.04, 0.04, 1.0), "1:1": rgba(0.98, 0.98, 0.98, 1.0)}},
+            GLASS: {"id": GLASS, "name": "glass", "variableCollectionId": COLL, "resolvedType": "COLOR",
+                    "valuesByMode": {"1:0": rgba(1.0, 1.0, 1.0, 0.075), "1:1": rgba(0.9, 0.9, 0.9, 0.5)}}
+        }
+    }})
+}
+
+/// Characters' own fills bound to variables show the mode of the layer they are on, as the
+/// layer's fills do.
+#[test]
+fn characters_bound_to_variables_show_the_mode_of_their_layer() {
+    let bytes = serde_json::to_vec(&run_modes_kit()).unwrap();
+    let (doc, _) = load_bytes(&bytes, "run-modes.json").unwrap();
+    let price = |inside_instance: bool| doc.nodes().find(|n| n.name == "Price" && n.source.is_some() == inside_instance).unwrap();
+    // The colour each run draws: its paint's colour with the paint's opacity on it.
+    let drawn = |n: &Node| -> Vec<(f32, f32)> {
+        let NodeKind::Text(t) = &n.kind else { panic!("{:?}", n.kind) };
+        t.runs
+            .iter()
+            .map(|r| {
+                let p = &r.style.fills.as_ref().unwrap()[0];
+                let c = p.solid_color().unwrap();
+                (c.r, c.a)
+            })
+            .collect()
+    };
+    let near = |a: &[(f32, f32)], b: &[(f32, f32)]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.0 - y.0).abs() < 2e-3 && (x.1 - y.1).abs() < 2e-3);
+    // The main shows Dark, as saved.
+    let main = drawn(price(false));
+    assert!(near(&main, &[(0.04, 1.0), (1.0, 0.075)]), "{main:?}");
+    // The instance shows Light, as its layer's fill does.
+    let inst = drawn(price(true));
+    assert!(near(&inst, &[(0.98, 1.0), (0.9, 0.5)]), "{inst:?}");
+    assert!((price(true).fills[0].solid_color().unwrap().r - 0.98).abs() < 2e-3);
+    // Back on the default mode, the instance's characters follow.
+    let mut doc = doc;
+    let frame = doc.nodes().find(|n| n.name == "Light").unwrap().id;
+    doc.get_mut(frame).unwrap().var_modes.clear();
+    crate::cmd::styles::apply_bindings(&mut doc);
+    let inst = drawn(doc.nodes().find(|n| n.name == "Price" && n.source.is_some()).unwrap());
+    assert!(near(&inst, &[(0.04, 1.0), (1.0, 0.075)]), "{inst:?}");
+}
+
+/// Recolouring characters bound to a variable sticks: the edited run drops its binding (the
+/// variable would write its colour back), the others keep theirs.
+#[test]
+fn recolouring_bound_characters_drops_their_binding() {
+    let bytes = serde_json::to_vec(&run_modes_kit()).unwrap();
+    let (doc, _) = load_bytes(&bytes, "run-modes.json").unwrap();
+    let main = doc.nodes().find(|n| n.name == "Price" && n.source.is_none()).unwrap().id;
+    let runs = |n: &Node| n.bound.keys().filter(|k| k.starts_with("runs/")).cloned().collect::<Vec<_>>();
+    assert_eq!(runs(doc.node(main).unwrap()), ["runs/0-1/fills/0/color", "runs/1-6/fills/0/color"]);
+    let mut s = crate::Session::with_document(doc);
+    s.execute("text.style", &json!({"ids": [main.0], "start": 0, "end": 1, "textFills": ["#FF0000"]})).unwrap();
+    let doc = s.doc().unwrap();
+    let n = doc.node(main).unwrap();
+    assert_eq!(runs(n), ["runs/1-6/fills/0/color"]);
+    let NodeKind::Text(t) = &n.kind else { panic!() };
+    assert_eq!(t.runs[0].style.fills.as_ref().unwrap()[0].solid_color().unwrap().to_rgba8(), [255, 0, 0, 255]);
+}
+
+/// "AABBCC": AA red, BB bound to `ink` (near black in Dark, near white in Light), CC blue.
+fn three_runs() -> (crate::Session, NodeId) {
+    const COLL: &str = "VariableCollectionId:1:1";
+    const INK: &str = "VariableID:1:20";
+    let rgba = |r: f64, g: f64, b: f64, a: f64| json!({"r": r, "g": g, "b": b, "a": a});
+    let kit = json!({"name": "Three", "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+        {"id": "0:1", "name": "Page", "type": "CANVAS", "children": [
+            {"id": "5:2", "name": "T", "type": "TEXT", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 60, "y": 20}, "characters": "AABBCC",
+             "style": {"fontFamily": "Inter", "fontSize": 14},
+             "fills": [{"type": "SOLID", "color": rgba(0.0, 0.0, 0.0, 1.0)}],
+             "characterStyleOverrides": [1, 1, 2, 2, 3, 3],
+             "styleOverrideTable": {
+                 "1": {"fills": [{"type": "SOLID", "color": rgba(1.0, 0.0, 0.0, 1.0)}]},
+                 "2": {"fills": [{"type": "SOLID", "color": rgba(0.04, 0.04, 0.04, 1.0), "boundVariables": {"color": {"type": "VARIABLE_ALIAS", "id": INK}}}]},
+                 "3": {"fills": [{"type": "SOLID", "color": rgba(0.0, 0.0, 1.0, 1.0)}]}
+             }}
+        ]}
+    ]}, "components": {}, "styles": {},
+    "meta": {
+        "variableCollections": {COLL: {"id": COLL, "name": "Theme", "key": "c", "defaultModeId": "1:0", "remote": false, "hiddenFromPublishing": false,
+            "variableIds": [INK], "modes": [{"modeId": "1:0", "name": "Dark"}, {"modeId": "1:1", "name": "Light"}]}},
+        "variables": {
+            INK: {"id": INK, "name": "ink", "variableCollectionId": COLL, "resolvedType": "COLOR",
+                  "valuesByMode": {"1:0": rgba(0.04, 0.04, 0.04, 1.0), "1:1": rgba(0.98, 0.98, 0.98, 1.0)}}
+        }
+    }});
+    let (doc, _) = load_bytes(&serde_json::to_vec(&kit).unwrap(), "three.json").unwrap();
+    let id = doc.nodes().find(|n| n.name == "T").unwrap().id;
+    (crate::Session::with_document(doc), id)
+}
+
+/// Each run's range and the colour of its own first paint.
+fn run_colors(s: &crate::Session, id: NodeId) -> Vec<(usize, usize, [u8; 4])> {
+    let NodeKind::Text(t) = &s.doc().unwrap().node(id).unwrap().kind else { panic!() };
+    t.runs.iter().map(|r| (r.start, r.end, r.style.fills.as_ref().unwrap()[0].solid_color().unwrap().to_rgba8())).collect()
+}
+
+/// Deleting the characters before a bound run moves its binding along: the run that slides into
+/// its old range keeps its colour, and the bound run still follows the mode.
+#[test]
+fn deleting_before_bound_characters_moves_their_binding_along() {
+    let (mut s, id) = three_runs();
+    s.execute("text.edit.begin", &json!({"id": id.0, "caret": 2})).unwrap();
+    crate::canvas::textedit::key(&mut s, "Backspace", false, false, false).unwrap();
+    crate::canvas::textedit::key(&mut s, "Backspace", false, false, false).unwrap();
+    assert_eq!(run_colors(&s, id), [(0, 2, [10, 10, 10, 255]), (2, 4, [0, 0, 255, 255])]);
+    s.execute("text.edit.end", &json!({})).unwrap();
+    let page = s.page().unwrap();
+    s.execute("variable.setMode", &json!({"ids": [page.0], "collection": "VariableCollectionId:1:1", "mode": "1:1"})).unwrap();
+    assert_eq!(run_colors(&s, id), [(0, 2, [250, 250, 250, 255]), (2, 4, [0, 0, 255, 255])]);
+}
+
+/// Typing inside a bound run grows the run and its binding with it.
+#[test]
+fn typing_inside_bound_characters_keeps_their_binding() {
+    let (mut s, id) = three_runs();
+    s.execute("text.edit.begin", &json!({"id": id.0, "caret": 3})).unwrap();
+    crate::canvas::textedit::insert(&mut s, "X").unwrap();
+    s.execute("text.edit.end", &json!({})).unwrap();
+    let page = s.page().unwrap();
+    s.execute("variable.setMode", &json!({"ids": [page.0], "collection": "VariableCollectionId:1:1", "mode": "1:1"})).unwrap();
+    assert_eq!(run_colors(&s, id), [(0, 2, [255, 0, 0, 255]), (2, 5, [250, 250, 250, 255]), (5, 7, [0, 0, 255, 255])]);
+}

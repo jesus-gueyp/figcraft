@@ -96,7 +96,7 @@ fn seen(doc: &Document) -> Seen {
 }
 
 #[test]
-fn local_case_decoration_and_paragraph_values_beat_the_shared_style() {
+fn a_linked_style_owns_case_and_decoration_and_local_paragraph_values_beat_it() {
     let shared = vec![
         ("textCase", Kv::Enum("UPPER")),
         ("textDecoration", Kv::Enum("UNDERLINE")),
@@ -106,7 +106,8 @@ fn local_case_decoration_and_paragraph_values_beat_the_shared_style() {
     // Nothing set on the layer: the style's values stay.
     let s = seen(&linked(shared.clone(), vec![]));
     assert_eq!((s.case, s.decoration, s.spacing, s.indent), (TextCase::Upper, TextDecoration::Underline, 24.0, 12.0));
-    // Explicit values on the layer win, and "original", "none" and zero clear the style's.
+    // Explicit paragraph values on the layer win, and zero clears the style's. Case and decoration
+    // belong to the linked style: Figma shows the style's, whatever the layer still holds.
     let cleared = vec![
         ("textCase", Kv::Enum("ORIGINAL")),
         ("textDecoration", Kv::Enum("NONE")),
@@ -114,7 +115,7 @@ fn local_case_decoration_and_paragraph_values_beat_the_shared_style() {
         ("paragraphIndent", Kv::Float(0.0)),
     ];
     let s = seen(&linked(shared.clone(), cleared));
-    assert_eq!((s.case, s.decoration, s.spacing, s.indent), (TextCase::Original, TextDecoration::None, 0.0, 0.0));
+    assert_eq!((s.case, s.decoration, s.spacing, s.indent), (TextCase::Upper, TextDecoration::Underline, 0.0, 0.0));
     assert_eq!(s.shared_case, TextCase::Upper, "a local value must not change the definition");
     let local = vec![
         ("textCase", Kv::Enum("SMALL_CAPS_FORCED")),
@@ -122,15 +123,16 @@ fn local_case_decoration_and_paragraph_values_beat_the_shared_style() {
         ("paragraphSpacing", Kv::Float(6.0)),
         ("paragraphIndent", Kv::Float(3.0)),
     ];
+    // A style that leaves them out has the defaults (checked live: 28 of 28 such layers show them).
     let s = seen(&linked(vec![], local));
-    assert_eq!((s.case, s.decoration, s.spacing, s.indent), (TextCase::SmallCaps, TextDecoration::Strikethrough, 6.0, 3.0));
+    assert_eq!((s.case, s.decoration, s.spacing, s.indent), (TextCase::Original, TextDecoration::None, 6.0, 3.0));
     // A value the importer does not know leaves the style's in place.
     let s = seen(&linked(shared, vec![("textCase", Kv::Enum("UNSUPPORTED_CASE")), ("textDecoration", Kv::Enum("WAVY"))]));
     assert_eq!((s.case, s.decoration), (TextCase::Upper, TextDecoration::Underline));
 }
 
 #[test]
-fn an_instance_override_beats_the_shared_style_and_a_detach_unlinks_it() {
+fn an_instance_override_does_not_beat_the_shared_style_and_a_detach_unlinks_it() {
     let value = rest(vec![
         node(10, "TEXT", "Body", Some(2), vec![("styleType", Kv::Enum("TEXT")), ("fontName", font("Inter")), ("fontSize", Kv::Float(14.0))]),
         node(20, "SYMBOL", "Main", Some(2), vec![]),
@@ -176,7 +178,7 @@ fn an_instance_override_beats_the_shared_style_and_a_detach_unlinks_it() {
         ),
     ]);
     let label = find(find(&value["document"], "Inst").unwrap(), "Label").unwrap();
-    assert_eq!(label["style"]["fontSize"].as_f64(), Some(30.0), "the override beats the style");
+    assert_eq!(label["style"]["fontSize"].as_f64(), Some(14.0), "a plain size override doesn't beat the linked style (live export: 0 of 16 such rows render)");
     let detached = find(&value["document"], "Detached").unwrap();
     assert!(detached["styles"].get("text").is_none(), "{}", detached["styles"]);
     assert_eq!(detached["style"]["fontSize"].as_f64(), Some(40.0));
@@ -242,7 +244,7 @@ fn a_library_text_style_linked_by_asset_key_is_resolved() {
 }
 
 #[test]
-fn a_library_text_style_an_instance_links_beats_the_copies_below_it_and_outer_overrides_beat_it() {
+fn a_library_text_style_an_instance_links_beats_the_copies_below_it_and_plain_outer_overrides() {
     let value = rest(vec![
         library_heading(),
         node(11, "TEXT", "Body", Some(2), vec![("styleType", Kv::Enum("TEXT")), ("fontName", font("Inter")), ("fontSize", Kv::Float(14.0))]),
@@ -266,7 +268,7 @@ fn a_library_text_style_an_instance_links_beats_the_copies_below_it_and_outer_ov
     assert_eq!(linked["style"]["fontSize"].as_f64(), Some(24.0), "the linked style beats the copies below it");
     let outer = find(find(&value["document"], "Outer").unwrap(), "Label").unwrap();
     assert_eq!(outer["styles"]["text"], "9:10");
-    assert_eq!(outer["style"]["fontSize"].as_f64(), Some(30.0), "an override above the link is kept");
+    assert_eq!(outer["style"]["fontSize"].as_f64(), Some(24.0), "a plain size override above the link doesn't beat the style (live export: 0 of 16 such rows render)");
 }
 
 #[test]

@@ -224,7 +224,7 @@ impl<'d> Exporter<'d> {
                     td.take_paragraph_style(paragraph);
                     let fills = [Paint::solid(Color::BLACK)];
                     f.push(("fillPaints", self.paints(style.fills.as_deref().unwrap_or(&fills), true, &none)));
-                    self.text(&td, &fills, &mut f);
+                    self.text(&td, &fills, &none, &mut f);
                 }
             }
             self.nodes.push(o(f));
@@ -329,6 +329,19 @@ impl<'d> Exporter<'d> {
         ]))
     }
 
+    /// The variables bound to a text's runs' own paints (`runs/<start>-<end>/fills/<i>/color`).
+    pub(super) fn run_bound(&mut self, n: &Node) -> Bound {
+        let mut out = Bound::default();
+        for (key, var) in &n.bound {
+            if let Some(at) = run_at(key)
+                && let Some(a) = self.alias(var)
+            {
+                out.runs.insert(at, a);
+            }
+        }
+        out
+    }
+
     /// Layer `n`'s variable bindings, sorted into the fields that carry them. What the format has
     /// no field for stays as the value the layer already shows, with a warning.
     pub(super) fn bound(&mut self, n: &Node) -> Bound {
@@ -356,6 +369,8 @@ impl<'d> Exporter<'d> {
                     }
                     continue;
                 }
+                // The characters' own paints: written with the text ([`Self::run_bound`]).
+                (["runs", ..], _) if run_at(key).is_some() => continue,
                 ([list @ ("effects" | "layoutGrids"), i, field], _) => {
                     let names: &[&'static str] = if *list == "effects" {
                         &["color", "radius", "spread", "offsetX", "offsetY", "startRadius"]
@@ -429,4 +444,13 @@ impl<'d> Exporter<'d> {
         }
         out
     }
+}
+
+/// The run and paint a binding of a text's own character paints names:
+/// `runs/<start>-<end>/fills/<i>/color` → (start, end, i).
+fn run_at(key: &str) -> Option<(usize, usize, usize)> {
+    let index = |i: &str| i.parse::<usize>().ok().filter(|_| !i.is_empty() && i.bytes().all(|c| c.is_ascii_digit()));
+    let [range, i] = key.strip_prefix("runs/")?.strip_suffix("/color")?.split("/fills/").collect::<Vec<_>>()[..] else { return None };
+    let (a, b) = range.split_once('-')?;
+    Some((index(a)?, index(b)?, index(i)?))
 }

@@ -820,3 +820,17 @@ fn a_start_on_every_line_counts_only_where_the_list_starts() {
     let offsets: Vec<u32> = (0..t.paragraph_count()).map(|p| t.para_list(p).start_offset).collect();
     assert_eq!(offsets, [4, 0, 0]);
 }
+
+/// The file leaves a zero radius out: a component set without one is square, not the rounded
+/// default a new set gets.
+#[test]
+fn a_component_set_without_a_radius_is_square() {
+    let (doc, _) = imp(&components_file());
+    let set = doc.nodes().find(|n| matches!(n.kind, NodeKind::ComponentSet { .. })).unwrap();
+    assert_eq!(set.corners.radii, [0.0; 4]);
+    let mut file = components_file();
+    file["document"]["children"][0]["children"][0]["cornerRadius"] = json!(5);
+    let (doc, _) = imp(&file);
+    let set = doc.nodes().find(|n| matches!(n.kind, NodeKind::ComponentSet { .. })).unwrap();
+    assert_eq!(set.corners.radii, [5.0; 4]);
+}

@@ -73,7 +73,13 @@ pub fn load_bytes(bytes: &[u8], name_hint: &str) -> Result<(Document, Vec<String
 /// [`load`] with the version history, also telling whether the file was REST API file JSON. A REST
 /// import reads its variables from `variables`, else from a variables JSON next to the file.
 pub fn load_path(path: &str, variables: Option<&Value>) -> Result<(figcraft_format::Loaded, bool)> {
-    load_path_with_budget(path, variables, false).map(|(loaded, rest, _)| (loaded, rest))
+    // No dialog offers the larger budget here (the desktop asks first), so a headless caller takes it
+    // when the default one refuses a .fig; the decoder's hard ceilings still apply.
+    match load_path_with_budget(path, variables, false) {
+        Err(crate::EngineError::FigImportBudget(_)) => load_path_with_budget(path, variables, true),
+        r => r,
+    }
+    .map(|(loaded, rest, _)| (loaded, rest))
 }
 
 pub(super) fn load_path_with_budget(path: &str, variables: Option<&Value>, higher: bool) -> Result<(figcraft_format::Loaded, bool, bool)> {
@@ -735,9 +741,7 @@ fn missing_penpot_font_warnings(doc: &Document, families: &[String]) -> Vec<Stri
 /// Link imported instances to their mains (layer sources, overrides found by comparing values),
 /// innermost first so outer instances settle last.
 fn link_instances(doc: &mut Document) {
-    crate::cmd::styles::unfold_imported_bound_alpha(doc);
     crate::style_vars::after_load(doc);
-    crate::cmd::styles::apply_paint_bindings_on_load(doc);
     let mut insts: Vec<(usize, NodeId)> =
         doc.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })).map(|n| (doc.ancestors(n.id).len(), n.id)).collect();
     insts.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -746,6 +750,10 @@ fn link_instances(doc: &mut Document) {
     for (_, i) in insts {
         crate::components::rebase_instance_with(doc, i, &mut mains);
     }
+    // After rebasing: an instance's layers know the main's layers they mirror, whose modes the
+    // file cached their bound paints' alphas in.
+    crate::cmd::styles::unfold_imported_bound_alpha(doc);
+    crate::cmd::styles::apply_paint_bindings_on_load(doc);
     crate::cmd::styles::apply_prop_bindings_on_load(doc);
 }
 

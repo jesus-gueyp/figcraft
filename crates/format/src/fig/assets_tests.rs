@@ -551,6 +551,36 @@ fn text_styles_on_part_of_a_text_are_written_as_values() {
     assert_eq!(td.runs.iter().map(|r| r.style.font_size).collect::<Vec<_>>(), [12.0]);
 }
 
+/// Characters whose own fill is bound to a variable keep the binding through a round trip, and
+/// runs alike but bound to different variables stay apart.
+#[test]
+fn characters_bound_to_variables_round_trip() {
+    let mut doc = themed();
+    let page = doc.first_page().unwrap();
+    let ink = Color::new(0.0, 0.0, 0.0, 1.0);
+    add(&mut doc, page, NodeKind::Text(TextData::new("$85.00").into()), "Price", (0.0, 300.0), (60.0, 20.0), &|n| {
+        n.fills = vec![Paint::solid(ink)];
+        if let NodeKind::Text(td) = &mut n.kind {
+            let run = TextStyle { fills: Some(vec![Paint::solid(ink)]), ..td.style.clone() };
+            td.runs = vec![StyleRun { start: 0, end: 1, style: run.clone() }, StyleRun { start: 3, end: 6, style: run }];
+        }
+        n.bound.insert("runs/0-1/fills/0/color".into(), "v-fg".into());
+    });
+    let nodes = written(&doc);
+    let price = named(&nodes, "Price");
+    let table = price["textData"]["styleOverrideTable"].as_array().unwrap();
+    assert_eq!(table.len(), 2, "{table:?}");
+    assert_eq!(table[0]["fillPaints"][0]["colorVar"]["value"]["alias"]["guid"], named(&nodes, "color/fg")["guid"]);
+    assert!(table[1]["fillPaints"][0].get("colorVar").is_none());
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    let fg = back.variables.variables.iter().find(|v| v.name == "color/fg").unwrap().id.clone();
+    let price = back.nodes().find(|n| n.name == "Price").unwrap();
+    let runs: Vec<(&str, &str)> = price.bound.iter().filter(|(k, _)| k.starts_with("runs/")).map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(runs, [("runs/0-1/fills/0/color", fg.as_str())]);
+}
+
 /// A component (a box that scales with it, a label that stays put) and instances of it: as it
 /// is, resized, and scaled 1.5 times as a whole. Returns the document and the instances.
 fn sized() -> (Document, [NodeId; 3]) {
@@ -581,7 +611,9 @@ fn sized() -> (Document, [NodeId; 3]) {
     (n.width, n.height) = (200.0, 120.0);
     let b = doc.node_mut(kids(&doc, insts[1])[0]).unwrap();
     (b.width, b.height, b.transform) = (80.0, 80.0, Affine::translate((20.0, 20.0)));
-    // Scaled: every length grows, stroke weights and the font size too.
+    // Scaled: every length grows, stroke weights and the font size too, and the instance keeps the
+    // factor (what the Scale tool sets).
+    doc.node_mut(insts[2]).unwrap().scale_factor = 1.5;
     for id in std::iter::once(insts[2]).chain(kids(&doc, insts[2])) {
         let n = doc.node_mut(id).unwrap();
         (n.width, n.height) = (n.width * 1.5, n.height * 1.5);
@@ -1198,7 +1230,56 @@ fn a_scaled_instance_keeps_a_main_equal_text_length_above_its_shared_style() {
     }
     let nodes = written(&doc);
     assert_eq!(named(&nodes, "Scaled")["symbolData"]["uniformScaleFactor"], 1.5);
-    same_after_round_trip(&doc, "one text length reset above an inherited shared style");
+    // Figma ignores a plain size above a linked style, so the layer is written unlinked with the
+    // values it draws; the rest reads back as written.
+    let (bytes, _) = export(&doc, None).unwrap();
+    let (mut back, notes) = import(&bytes, "x").unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    let shown = back.node(back.node(back.nodes().find(|n| n.name == "Scaled").unwrap().id).unwrap().children[1]).unwrap();
+    let NodeKind::Text(td) = &shown.kind else { panic!("text fixture") };
+    assert_eq!((td.style.font_size, td.style.line_height), (12.0, LineHeight::Pixels(36.0)));
+    assert_eq!(shown.styles.text, None, "the layer comes back without the style link");
+    let mut expected = doc.clone();
+    expected.node_mut(child).unwrap().styles.text = None;
+    by_name(&mut expected);
+    by_name(&mut back);
+    assert_same(&expected, &back, "one text length reset above an inherited shared style");
+}
+
+/// A document with a text style (Inter 12, 24 px lines) and a text in a page linking it, edited.
+fn linked_text(edit: &dyn Fn(&mut TextData)) -> Vec<Value> {
+    let mut doc = Document::new("Linked");
+    let page = doc.first_page().unwrap();
+    let base = TextStyle { font_size: 12.0, line_height: LineHeight::Pixels(24.0), ..TextStyle::default() };
+    doc.styles.push(Style {
+        id: "label-style".into(),
+        name: "Label style".into(),
+        description: String::new(),
+        kind: StyleKind::Text { style: base.clone(), paragraph: Default::default() },
+        bound: Default::default(),
+    });
+    let id = add(&mut doc, page, NodeKind::Text(TextData::new("Hi").into()), "Label", (0.0, 0.0), (40.0, 20.0), &|n| {
+        n.styles.text = Some("label-style".into());
+        let NodeKind::Text(td) = &mut n.kind else { panic!("text") };
+        td.style = base.clone();
+        edit(td);
+    });
+    assert!(doc.node(id).is_some());
+    written(&doc)
+}
+
+#[test]
+fn a_text_that_differs_from_its_linked_style_is_written_unlinked_with_its_values() {
+    let nodes = linked_text(&|td| td.style.font_size = 15.0);
+    let label = named(&nodes, "Label");
+    assert!(label.get("styleIdForText").is_none(), "{label}");
+    assert_eq!(label["fontSize"], 15.0);
+}
+
+#[test]
+fn a_text_that_matches_its_linked_style_stays_linked() {
+    let nodes = linked_text(&|_| {});
+    assert!(named(&nodes, "Label").get("styleIdForText").is_some());
 }
 
 #[test]
@@ -1233,7 +1314,9 @@ fn a_scaled_instance_keeps_reset_lists_above_a_changed_style_link() {
         let nodes = written(&doc);
         let name = if scaled { "Scaled" } else { "Same" };
         assert_eq!(named(&nodes, name)["symbolData"]["uniformScaleFactor"], if scaled { 1.5 } else { 1.0 });
-        if value == Some(20.0) {
+        // A scaled instance draws a linked style's lengths times its factor, so its 20 is not a 20
+        // there: only an unscaled instance leaves it to the link.
+        if value == Some(20.0) && !scaled {
             let inst = named(&nodes, name);
             for rows in [&inst["symbolData"]["symbolOverrides"], &inst["derivedSymbolData"]] {
                 assert!(

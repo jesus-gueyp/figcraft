@@ -28,7 +28,7 @@ message StyleId GUID guid
 message LayoutGrid float sectionSize, float gutterSize, float offset, float numSections
 message GUIDPath GUID[] guids
 message SymbolData GUID symbolID, NodeChange[] symbolOverrides, float uniformScaleFactor
-message NodeChange GUID guid, ParentIndex parentIndex, NodeType type, string name, Vector size, Matrix transform, float cornerRadius, float strokeWeight, float[] dashPattern, float fontSize, FontName fontName, TextData textData, SymbolData symbolData, StackMode stackMode, float stackSpacing, float stackHorizontalPadding, float stackVerticalPadding, float stackCounterSpacing, Effect[] effects, Number lineHeight, Number letterSpacing, NodeChange[] derivedSymbolData, GUIDPath guidPath, StyleType styleType, StyleId styleIdForEffect, StyleId styleIdForGrid, LayoutGrid[] layoutGrids
+message NodeChange GUID guid, ParentIndex parentIndex, NodeType type, string name, Vector size, Matrix transform, float cornerRadius, float strokeWeight, float[] dashPattern, float fontSize, FontName fontName, TextData textData, SymbolData symbolData, StackMode stackMode, float stackSpacing, float stackHorizontalPadding, float stackVerticalPadding, float stackPaddingRight, float stackPaddingBottom, float stackCounterSpacing, Effect[] effects, Number lineHeight, Number letterSpacing, NodeChange[] derivedSymbolData, GUIDPath guidPath, StyleType styleType, StyleId styleIdForEffect, StyleId styleIdForGrid, LayoutGrid[] layoutGrids
 message Blob byte[] bytes
 message Message NodeChange[] nodeChanges, Blob[] blobs
 ";
@@ -143,7 +143,7 @@ fn a_value_a_derived_row_gives_is_not_scaled_twice() {
 }
 
 #[test]
-fn an_override_row_is_not_scaled_either() {
+fn an_override_row_takes_the_instances_factor() {
     let mut nodes = page();
     nodes.extend(icon());
     let row = o(vec![("guidPath", o(vec![("guids", arr(vec![g(6)]))])), ("cornerRadius", f(7.0)), ("strokeWeight", f(3.0))]);
@@ -151,8 +151,10 @@ fn an_override_row_is_not_scaled_either() {
     nodes.push(node(9, Some((1, "\"")), "INSTANCE", "Half", vec![("size", xy(128.0, 128.0)), ("transform", at(300.0, 0.0)), ("symbolData", symbol)]));
     let doc = import_nodes(nodes);
     let m = first_child(&doc, "Half");
-    assert_eq!(m.corners.radii, [7.0; 4]);
-    assert_eq!(m.stroke.weight, 3.0);
+    // The row is in the main's space: the instance draws it times its factor (checked live: an
+    // override stroke weight of 4 draws at 3 under a factor of 0.75).
+    assert_eq!(m.corners.radii, [3.5; 4]);
+    assert_eq!(m.stroke.weight, 1.5);
     // What the override leaves alone still scales.
     assert_eq!(m.stroke.dashes, [8.0, 4.0]);
 }
@@ -173,6 +175,9 @@ fn a_scaled_auto_layout_instance_scales_its_gap_padding_and_text() {
             ("stackCounterSpacing", f(6.0)),
             ("stackHorizontalPadding", f(10.0)),
             ("stackVerticalPadding", f(10.0)),
+            // Figma writes every non-zero side.
+            ("stackPaddingRight", f(10.0)),
+            ("stackPaddingBottom", f(10.0)),
         ],
     ));
     let font = o(vec![("family", s("Inter")), ("style", s("Regular")), ("postscript", s(""))]);
@@ -302,11 +307,13 @@ fn a_nested_instances_own_rows_are_at_its_enclosing_mains_scale() {
         let kid = first_child(&doc, name);
         doc.node(kid.children[0]).unwrap()
     };
-    // Both rows are in Outer's space: Half draws them at half.
+    // Both rows are in Outer's space: Half draws them at half. Kid's own override row is in
+    // Inner's space, so it takes Kid's factor too (checked live: an override stroke weight of 4
+    // draws at 3 under a factor of 0.75); the derived size is at Kid's scale already.
     let half = dot_of("Half");
-    assert_eq!(([half.width, half.height], half.corners.radii), ([50.0, 50.0], [3.5; 4]));
+    assert_eq!(([half.width, half.height], half.corners.radii), ([50.0, 50.0], [1.75; 4]));
     let whole = dot_of("Whole");
-    assert_eq!(([whole.width, whole.height], whole.corners.radii), ([100.0, 100.0], [7.0; 4]));
+    assert_eq!(([whole.width, whole.height], whole.corners.radii), ([100.0, 100.0], [3.5; 4]));
 }
 
 #[test]
@@ -352,7 +359,8 @@ fn an_effect_style_takes_the_scale_of_the_layer_that_links_it() {
     ));
     // Kept: the main's own layer links the style, so the instance's factor applies.
     nodes.push(instance(9, (1, "\""), "Kept", 5, (128.0, 128.0), Some(0.5), vec![]));
-    // Swapped: a row of the instance links another style, which is at the instance's scale.
+    // Swapped: a row of the instance links another style; the row is in the main's space, so the
+    // instance's factor applies to it as well (checked live for override rows).
     let row = o(vec![("guidPath", o(vec![("guids", arr(vec![g(6)]))])), ("styleIdForEffect", link(31))]);
     let symbol = o(vec![("symbolID", g(5)), ("uniformScaleFactor", f(0.5)), ("symbolOverrides", arr(vec![row]))]);
     nodes.push(node(
@@ -367,7 +375,7 @@ fn an_effect_style_takes_the_scale_of_the_layer_that_links_it() {
         let EffectKind::DropShadow(sh) = &first_child(&doc, name).effects[0].kind else { panic!("not a drop shadow") };
         sh.radius
     };
-    assert_eq!((radius("Kept"), radius("Swapped")), (5.0, 10.0));
+    assert_eq!((radius("Kept"), radius("Swapped")), (5.0, 5.0));
 }
 
 #[test]
@@ -394,7 +402,10 @@ fn nested_scaled_style_overrides_keep_their_values_and_links_through_export() {
     nodes.push(node(9, Some((1, "#")), "INSTANCE", "Reset", vec![("size", xy(100.0, 100.0)), ("transform", at(600.0, 0.0)), ("symbolData", symbol)]));
     nodes.push(instance(10, (1, "$"), "Scaled", 7, (100.0, 100.0), Some(0.5), vec![]));
     let check = |doc: &Document| {
-        for (name, radius, gap) in [("Reset", 5.0, 10.0), ("Scaled", 2.5, 5.0)] {
+        // Reset's row addresses a layer of Kid (0.5) in Reset (0.5): it is in Inner's space and draws
+        // at both factors (checked live and on a real file: override rows take the factor of every
+        // scaled instance on their path).
+        for (name, radius, gap) in [("Reset", 1.25, 2.5), ("Scaled", 2.5, 5.0)] {
             let kid = first_child(doc, name);
             let mark = doc.node(kid.children[0]).unwrap();
             let EffectKind::DropShadow(sh) = &mark.effects[0].kind else { panic!("shadow fixture") };
@@ -406,6 +417,37 @@ fn nested_scaled_style_overrides_keep_their_values_and_links_through_export() {
             assert_eq!(mark.styles.effect.as_ref(), Some(&effect.id));
             assert_eq!(mark.styles.grid.as_ref(), Some(&grid.id));
         }
+    };
+    let doc = import_nodes(nodes);
+    check(&doc);
+    let (bytes, _) = export(&doc, None).unwrap();
+    check(&import(&bytes, "round trip").unwrap().0);
+}
+
+/// Rows an outer instance writes for a scaled instance nested in its main are in that instance's
+/// main space (a real file: a row size of 42.667 draws at 32 and a stroke weight of 4 at 3 under
+/// 0.75), and the export writes them in the same space.
+#[test]
+fn an_outer_instances_rows_for_a_scaled_nested_instance_survive_export() {
+    let mut nodes = page();
+    nodes.push(node(5, Some((1, "!")), "SYMBOL", "Inner", vec![("size", xy(200.0, 200.0)), ("transform", at(0.0, 0.0))]));
+    nodes.push(node(
+        6,
+        Some((5, "!")),
+        "ROUNDED_RECTANGLE",
+        "Mark",
+        vec![("size", xy(200.0, 200.0)), ("transform", at(0.0, 0.0)), ("strokeWeight", f(8.0))],
+    ));
+    nodes.push(node(7, Some((1, "\"")), "SYMBOL", "Outer", vec![("size", xy(200.0, 200.0)), ("transform", at(300.0, 0.0))]));
+    nodes.push(set(instance(8, (7, "!"), "Kid", 5, (100.0, 100.0), Some(0.5), vec![]), "transform", at(0.0, 0.0)));
+    let size_row = o(vec![("guidPath", o(vec![("guids", arr(vec![g(8)]))])), ("size", xy(84.0, 84.0))]);
+    let weight_row = o(vec![("guidPath", o(vec![("guids", arr(vec![g(8), g(6)]))])), ("strokeWeight", f(4.0))]);
+    let symbol = o(vec![("symbolID", g(7)), ("symbolOverrides", arr(vec![size_row, weight_row]))]);
+    nodes.push(node(9, Some((1, "#")), "INSTANCE", "Button", vec![("size", xy(200.0, 200.0)), ("transform", at(600.0, 0.0)), ("symbolData", symbol)]));
+    let check = |doc: &Document| {
+        let kid = first_child(doc, "Button");
+        assert_eq!([kid.width, kid.height], [42.0, 42.0]);
+        assert_eq!(doc.node(kid.children[0]).unwrap().stroke.weight, 2.0);
     };
     let doc = import_nodes(nodes);
     check(&doc);

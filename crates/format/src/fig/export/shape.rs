@@ -7,8 +7,9 @@ use super::{
 
 impl<'d> Exporter<'d> {
     /// Text: its style, box settings, and characters with their styled runs. `fills`: the layer's
-    /// (what runs without fills of their own show when the text's own style sets other fills).
-    pub(super) fn text(&mut self, td: &TextData, fills: &[Paint], f: &mut Fields) {
+    /// (what runs without fills of their own show when the text's own style sets other fills);
+    /// `bound`: the layer's variables, whose `runs` bind the runs' own paints.
+    pub(super) fn text(&mut self, td: &TextData, fills: &[Paint], bound: &Bound, f: &mut Fields) {
         style_fields(&td.style, f);
         let (ha, va) = (
             match td.align_h {
@@ -69,22 +70,29 @@ impl<'d> Exporter<'d> {
             self.warn("text longer than 1,048,576 characters was cut");
         }
         let spans = td.spans();
-        let mut table: Vec<&TextStyle> = Vec::new();
+        // Each entry's style and the variables its own paints are bound to.
+        let mut table: Vec<(&TextStyle, Bound)> = Vec::new();
         // Each distinct style once, found by its serialized form rather than by comparing it
         // with every earlier one (quadratic in the number of distinct styles).
         let mut index: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let mut span_ids = Vec::with_capacity(spans.len());
-        for (_, _, st) in &spans {
+        for (a, z, st) in &spans {
+            let run_bound = Bound {
+                paints: bound.runs.range((*a, *z, 0)..=(*a, *z, usize::MAX)).map(|(at, v)| ((true, at.2), v.clone())).collect(),
+                ..Bound::default()
+            };
             span_ids.push(if **st == td.style {
                 0
             } else {
+                // Runs alike but bound to different variables are different entries.
+                let vars = run_bound.paints.iter().map(|(at, v)| format!("{at:?}{v:?}")).collect::<String>();
                 match serde_json::to_string(st) {
-                    Ok(key) => *index.entry(key).or_insert_with(|| {
-                        table.push(st);
+                    Ok(key) => *index.entry(key + &vars).or_insert_with(|| {
+                        table.push((st, run_bound));
                         table.len() as u32
                     }),
                     Err(_) => {
-                        table.push(st);
+                        table.push((st, run_bound));
                         table.len() as u32
                     }
                 }
@@ -110,15 +118,17 @@ impl<'d> Exporter<'d> {
             let entries = table
                 .iter()
                 .zip(1u32..)
-                .map(|(st, id)| {
+                .map(|((st, run_bound), id)| {
                     let mut ef: Fields = vec![("styleID", u(id))];
                     style_fields(st, &mut ef);
                     // An empty link clears the text's own (a missing one would inherit it).
                     if st.link.is_none() && td.style.link.is_some() {
                         ef.push(("hyperlink", o(vec![("url", s(""))])));
                     }
-                    if let Some(p) = st.fills.as_deref().or(td.style.fills.as_ref().map(|_| fills)) {
-                        ef.push(("fillPaints", self.paints(p, true, &Bound::default())));
+                    if let Some(own) = st.fills.as_deref() {
+                        ef.push(("fillPaints", self.paints(own, true, run_bound)));
+                    } else if td.style.fills.is_some() {
+                        ef.push(("fillPaints", self.paints(fills, true, &Bound::default())));
                     }
                     o(ef)
                 })

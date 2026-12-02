@@ -1,29 +1,33 @@
 use super::common::{
-    bool_data, changed, layout_grid, prop_type, resolved_alike, scaled, sort_position, symbol_data, text_data, text_value, var_data, variant_pairs,
+    bool_data, changed, layout_grid, prop_type, resolved_alike, scaled, sort_position, symbol_data, unset, text_data, text_value, var_data, variant_pairs,
 };
-use super::scale::main_equal_lengths;
+use super::scale::{at_scale, main_equal_lengths, to_main_space};
 use super::{
-    AUX, BTreeMap, Bound, Exporter, Fields, Kv, LAYERS, MAX_NODES, Node, NodeId, NodeKind, PropDef, StyleKind, Value, arr, b, e, fl, guid, o, s,
+    AUX, BTreeMap, Bound, Exporter, Fields, Kv, LAYERS, MAX_NODES, Node, NodeId, NodeKind, PropDef, StyleKind, TextStyle, Value, arr, b, e, fl, guid, o, s,
 };
 use super::{MAX_SCALE_FACTOR, MIN_SCALE_FACTOR};
 
-/// A changed effect/grid style, and a payload only when it differs from that style's values.
+/// A changed effect/grid style, the list the layer shows (`current`) and the list the style gives.
 struct ListStyleOverride {
     link: &'static str,
     field: &'static str,
-    value: Option<Kv<'static>>,
+    current: Kv<'static>,
+    target: Kv<'static>,
 }
 
 /// Keep a changed style link below its deliberate payload. Putting both on one row makes the
-/// style beat the payload as a stale copy. Values equal to the new style need no override.
-fn separate_style_rows(of: &mut Fields, df: &mut Fields, styles: Vec<ListStyleOverride>) -> Fields {
+/// style beat the payload as a stale copy. Values equal to the new style need no override: in an
+/// instance scaled by `k` the style's lengths draw `k` times, so that is the style's list times `k`.
+fn separate_style_rows(of: &mut Fields, df: &mut Fields, styles: Vec<ListStyleOverride>, k: f64) -> Fields {
     let Some(path) = of.iter().find(|(k, _)| *k == "guidPath").cloned() else { return Vec::new() };
     let mut links = vec![path];
     for style in styles {
         let Some(link) = of.iter().find(|(k, _)| *k == style.link).cloned() else { continue };
         of.retain(|(k, _)| *k != style.field);
         df.retain(|(k, _)| *k != style.field);
-        if let Some(value) = style.value {
+        let shown = if k == 1.0 { style.target } else { at_scale(style.field, &style.target, k) };
+        if style.current != shown {
+            let value = style.current;
             of.retain(|(k, _)| *k != style.link);
             links.push(link);
             of.push((style.field, value));
@@ -162,6 +166,24 @@ impl<'d> Exporter<'d> {
         Some((entry, reference))
     }
 
+    /// The factor the instance `id` (a layer of a main) is written with. An instance written
+    /// later is worked out now: the rows an outer instance writes into it are in its space.
+    fn written_factor(&mut self, id: NodeId) -> f64 {
+        if let Some(k) = self.factors.get(&id) {
+            return *k;
+        }
+        // Guards a main that reaches itself.
+        self.factors.insert(id, 1.0);
+        let doc = self.doc;
+        if let Some(n) = doc.node(id)
+            && matches!(n.kind, NodeKind::Instance { .. })
+        {
+            let mut scratch = Vec::new();
+            self.layer(n, n.parent.and_then(|p| doc.node(p)), &mut scratch, false);
+        }
+        self.factors.get(&id).copied().unwrap_or(1.0)
+    }
+
     /// An instance: its main, the fields it and its layers override, the size, place and outline
     /// its layers get from that (derived data), its property values. `f`: its own fields so far.
     pub(super) fn instance(&mut self, n: &Node, main: NodeId, props: &BTreeMap<String, Value>, f: &mut Fields) {
@@ -195,11 +217,15 @@ impl<'d> Exporter<'d> {
             theirs: Fields,
             sized: bool,
             swap: Option<Kv<'static>>,
+            /// The factors of the scaled instances the row's layer sits in or is, below this one.
+            inner: f64,
+            /// A text layer's own text and the style it links; whether its main's layer links one.
+            text: Option<(TextStyle, String, bool)>,
         }
         let mut rows: Vec<Row> = Vec::new();
-        let mut stack: Vec<(NodeId, NodeId)> = n.children.iter().rev().map(|c| (*c, n.id)).collect();
+        let mut stack: Vec<(NodeId, NodeId, f64)> = n.children.iter().rev().map(|c| (*c, n.id, 1.0)).collect();
         let mut seen = 0usize;
-        while let Some((id, parent)) = stack.pop() {
+        while let Some((id, parent, above)) = stack.pop() {
             let Some(d) = doc.node(id) else { continue };
             // Layers written as private slot content are not overrides of the main's layers.
             if self.private_layers.contains(&id) {
@@ -209,7 +235,14 @@ impl<'d> Exporter<'d> {
             if seen > MAX_NODES {
                 break;
             }
-            stack.extend(d.children.iter().rev().map(|c| (*c, id)));
+            // An override row is in the main's space of the deepest instance its layer sits in (or
+            // is): a scaled nested instance's factor applies to the rows of the layers below it.
+            let own = match (&d.kind, d.source) {
+                (NodeKind::Instance { .. }, Some(src)) => self.written_factor(src),
+                _ => 1.0,
+            };
+            let inner = above * own;
+            stack.extend(d.children.iter().rev().map(|c| (*c, id, inner)));
             let path = self.layer_path(d, n.id, main, 0);
             let guids: Option<Vec<Kv>> = path.and_then(|p| p.iter().map(|x| self.guid_of(*x)).collect());
             let (Some(guids), Some(src)) = (guids, d.source.and_then(|src| doc.node(src))) else {
@@ -217,7 +250,9 @@ impl<'d> Exporter<'d> {
                 continue;
             };
             let (mut mine, mut theirs) = (Vec::new(), Vec::new());
+            self.keep_text_links = true;
             self.layer(d, doc.node(parent), &mut mine, true);
+            self.keep_text_links = false;
             self.layer(src, src.parent.and_then(|p| doc.node(p)), &mut theirs, true);
             // Property bindings belong to the main: an instance layer does not repeat them in the
             // document. Inherit them for the diff, or `changed` writes an "unset" row for
@@ -235,11 +270,15 @@ impl<'d> Exporter<'d> {
                 _ => None,
             };
             let sized = matches!(d.kind, NodeKind::Instance { .. }) || d.overrides.contains("size");
+            let text = match (&d.kind, &d.styles.text) {
+                (NodeKind::Text(td), Some(id)) => Some((td.style.clone(), id.clone(), theirs.iter().any(|(k, _)| *k == "styleIdForText"))),
+                _ => None,
+            };
             let main_equal_lengths = if scale_candidate.is_some() { main_equal_lengths(&mine, &theirs) } else { Vec::new() };
             let styles = self.changed_list_styles(d, &mine, &theirs);
             let mut changed = changed(mine, &theirs);
             self.bound_override_interactions(d, &mut changed);
-            rows.push(Row { path: o(vec![("guids", arr(guids))]), main_equal_lengths, styles, changed, theirs, sized, swap });
+            rows.push(Row { inner, path: o(vec![("guids", arr(guids))]), main_equal_lengths, styles, changed, theirs, sized, swap, text });
         }
         // An instance scaled as a whole (the Scale tool) is `factor` times its main in every length:
         // sizes, places and stroke weights, its own and its layers'. A resized one keeps its weights.
@@ -272,6 +311,10 @@ impl<'d> Exporter<'d> {
         let mut root_changed = changed(root_mine, &root_theirs);
         self.bound_override_interactions(n, &mut root_changed);
         of.extend(root_changed.into_iter().filter(|(k, v)| *k == "size" || !follows(k, v, &root_theirs)));
+        // Override rows are in the main's space; derived rows stay at the instance's scale.
+        if let Some(k) = factor {
+            to_main_space(&mut of, k);
+        }
         if of.len() > 1 {
             overrides.push(o(of));
         }
@@ -288,7 +331,20 @@ impl<'d> Exporter<'d> {
                 }
                 if follows { &mut df } else { &mut of }.push((k, v));
             }
-            let links = separate_style_rows(&mut of, &mut df, r.styles);
+            // Figma ignores plain fonts and sizes above a linked text style: a layer that differs
+            // from its style at its scale is unlinked, with the values it shows.
+            if let Some((style, id, linked)) = &r.text
+                && !self.text_fits_style(style, id, factor.unwrap_or(1.0) * r.inner)
+            {
+                of.retain(|(k, _)| *k != "styleIdForText");
+                if *linked {
+                    of.extend(unset("styleIdForText").map(|v| ("styleIdForText", v)));
+                }
+            }
+            let links = separate_style_rows(&mut of, &mut df, r.styles, factor.unwrap_or(1.0) * r.inner);
+            if factor.is_some() || r.inner != 1.0 {
+                to_main_space(&mut of, factor.unwrap_or(1.0) * r.inner);
+            }
             if links.len() > 1 {
                 overrides.push(o(links));
             }
@@ -300,6 +356,7 @@ impl<'d> Exporter<'d> {
                 overrides.push(o(of));
             }
         }
+        self.factors.insert(n.id, factor.unwrap_or(1.0));
         f.push(("symbolData", o(vec![("symbolID", symbol), ("symbolOverrides", arr(overrides)), ("uniformScaleFactor", fl(factor.unwrap_or(1.0)))])));
         if !derived.is_empty() {
             f.push(("derivedSymbolData", arr(derived)));
@@ -374,7 +431,7 @@ impl<'d> Exporter<'d> {
                 _ => continue,
             };
             let current = mine.iter().find(|(k, _)| *k == field).map_or_else(|| arr(Vec::new()), |(_, v)| v.clone());
-            out.push(ListStyleOverride { link, field, value: (current != target).then_some(current) });
+            out.push(ListStyleOverride { link, field, current, target });
         }
         out
     }

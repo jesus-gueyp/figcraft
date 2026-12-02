@@ -349,3 +349,17 @@ fn dragging_the_scale_tool_past_the_limit_stops_at_the_last_factor_that_fits() {
     assert!(near(radius(&s, copy_of(&s, i, a)), 4.0 * 500.0), "radius {}", radius(&s, copy_of(&s, i, a)));
     healthy(&s);
 }
+
+#[test]
+fn a_scaled_instance_keeps_its_factor_through_a_fig_round_trip() {
+    let mut s = Session::new();
+    let (_c, _a, i) = row_instance(&mut s);
+    ex(&mut s, "transform.scale", json!({"ids": [i], "factor": 0.5}));
+    let (bytes, _) = figcraft_format::fig::export(s.doc().unwrap(), None).unwrap();
+    let (back, _) = crate::cmd::file::load_bytes(&bytes, "scaled.fig").unwrap();
+    let inst = back.nodes().find(|n| matches!(n.kind, figcraft_doc::NodeKind::Instance { .. })).unwrap();
+    assert!(near(inst.scale_factor, 0.5), "factor {}", inst.scale_factor);
+    // Its bound radius still draws at half the variable's value once the file is open.
+    let rect = back.nodes().find(|n| n.source.is_some() && n.bound.contains_key("cornerRadius")).unwrap();
+    assert_eq!(rect.corners.radii, [2.0; 4]);
+}

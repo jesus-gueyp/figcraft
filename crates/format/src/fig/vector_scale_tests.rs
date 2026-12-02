@@ -101,7 +101,9 @@ fn vector_corner_radii_from_override_and_derived_rows_are_not_scaled_twice() {
         }
         nodes.push(copy);
         let doc = import(nodes);
-        assert_vector(child(&doc, "Copy"), 50.0, 3.0);
+        // A derived row is at the instance's scale already; an override row is in the main's space
+        // and takes the factor (checked live: an override stroke weight of 4 draws at 3 under 0.75).
+        assert_vector(child(&doc, "Copy"), 50.0, if derived { 3.0 } else { 1.5 });
     }
 }
 
@@ -126,7 +128,8 @@ fn nested_vector_corner_radii_take_the_scale_of_their_own_row() {
         nodes.push(instance(30, 1, 20, "Outer", 25.0, Some(0.5), vec![]));
         let doc = import(nodes);
         let inner = child(&doc, "Outer");
-        assert_vector(doc.node(inner.children[0]).unwrap(), 25.0, if own_row { 3.0 } else { 2.0 });
+        // The own row is in the main's space: Inner's factor and Outer's both apply (0.5 x 0.5).
+        assert_vector(doc.node(inner.children[0]).unwrap(), 25.0, if own_row { 1.5 } else { 2.0 });
     }
 }
 

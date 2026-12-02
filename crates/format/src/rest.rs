@@ -715,6 +715,9 @@ impl<'a> Ctx<'a> {
         props::stroke_props(j, &mut n.stroke);
         n.effects = props::effects(self, j);
         if n.kind.has_corner_radius() {
+            // A zero radius isn't written: a missing one is square, not a kind's default (a new
+            // component set's rounded corners).
+            n.corners.radii = [0.0; 4];
             props::corners(j, &mut n.corners.radii, &mut n.corners.smoothing);
         }
         if let Some(c) = props::constraints(j) {
@@ -1281,6 +1284,10 @@ impl<'a> Ctx<'a> {
             let props = self.instance_props(j);
             if let Some(n) = self.doc.node_mut(inst) {
                 n.kind = NodeKind::Instance { component: c, props };
+                // The Scale tool's factor (a `.fig` file's): the instance's bound lengths draw times it.
+                if let Some(k) = num(j, "scaleFactor").filter(|k| k.is_finite() && *k > 0.0) {
+                    n.scale_factor = k.clamp(1e-3, 1e3);
+                }
                 linked.push((inst, j));
             }
         }

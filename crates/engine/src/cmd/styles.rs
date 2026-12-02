@@ -1207,6 +1207,10 @@ pub(crate) fn detach_edited(doc: &mut Document, before: &[std::sync::Arc<Node>])
 
 /// The stored value a layer-level binding writes, comparable (`None`: the layer has no such field).
 fn bound_field(n: &Node, field: &str) -> Option<String> {
+    // A run's paint: an edit that recolours, moves or splits the run drops its binding.
+    if let Some(at) = run_binding(field) {
+        return Some(run_color(n, at).unwrap_or_default());
+    }
     let text = |f: &dyn Fn(&TextStyle) -> String| match &n.kind {
         NodeKind::Text(t) => Some(std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).map(f).collect::<Vec<_>>().join(",")),
         _ => None,
@@ -1287,7 +1291,7 @@ pub(crate) fn unfold_imported_bound_alpha(doc: &mut Document) {
         if let Some(p) = p
             && matches!(p.kind, PaintKind::Solid { .. })
         {
-            p.opacity = (p.opacity / a).min(1.0);
+            p.opacity = if a > 0.0 { (p.opacity / a).min(1.0) } else { 1.0 };
         }
     }
     let pending = doc.take_dirty();
@@ -1299,30 +1303,181 @@ pub(crate) fn unfold_imported_bound_alpha(doc: &mut Document) {
             }
         }
     }
-    let ids: Vec<NodeId> = doc.nodes().filter(|n| !n.bound.is_empty()).map(|n| n.id).collect();
-    for id in ids {
-        let found = doc.node(id).map(|n| alphas(&doc.variables, &n.bound, &doc.modes_for(id))).unwrap_or_default();
-        if found.is_empty() {
-            continue;
+    // The alpha in the opacity is the one the layer the paint was saved on had: inside an instance,
+    // a paint the instance doesn't override is its main's, cached in the main's modes. Work every
+    // alpha out from the paints as imported, then unfold.
+    fn paint(n: &Node, list: BoundList, j: usize) -> Option<&Paint> {
+        if list == BoundList::Fills { n.fills.get(j) } else { n.strokes.get(j) }
+    }
+    fn saved_on(doc: &Document, id: NodeId, list: BoundList, j: usize, field: &str) -> NodeId {
+        let same = |a: &Node, b: &Node| {
+            let (p, q) = (paint(a, list, j), paint(b, list, j));
+            p.zip(q).is_some_and(|(p, q)| p.opacity == q.opacity && format!("{:?}", p.kind) == format!("{:?}", q.kind))
+                && a.bound.get(field) == b.bound.get(field)
+        };
+        let mut at = id;
+        // Nested instances: a main's layer can itself be an instance's copy.
+        for _ in 0..64 {
+            let Some(n) = doc.node(at) else { break };
+            let Some(src) = n.source.and_then(|s| doc.node(s)) else { break };
+            if !same(n, src) {
+                break;
+            }
+            at = src.id;
         }
+        at
+    }
+    let mut unfolds: Vec<(NodeId, BoundList, usize, f32)> = Vec::new();
+    for n in doc.nodes().filter(|n| !n.bound.is_empty()) {
+        for (field, var) in &n.bound {
+            let Some((list @ (BoundList::Fills | BoundList::Strokes), j, "color")) = list_binding(field) else { continue };
+            let at = saved_on(doc, n.id, list, j, field);
+            // A cached alpha of 0 leaves the paint at 0 whatever its own opacity: Figma draws it at
+            // its own 1 in modes where the variable shows.
+            if let Some(VariableValue::Color(c)) = doc.variables.resolve(var, &doc.modes_for(at))
+                && c.a < 1.0
+            {
+                unfolds.push((n.id, list, j, c.a));
+            }
+        }
+    }
+    for (id, list, j, a) in unfolds {
         let Ok(n) = doc.get_mut(id) else { continue };
-        for (list, j, a) in found {
-            unfold(if list == BoundList::Fills { n.fills.get_mut(j) } else { n.strokes.get_mut(j) }, a);
+        unfold(if list == BoundList::Fills { n.fills.get_mut(j) } else { n.strokes.get_mut(j) }, a);
+    }
+    // The characters' own bound paints, the same way.
+    fn run_paint(n: &Node, at: (usize, usize, usize)) -> Option<&Paint> {
+        let NodeKind::Text(t) = &n.kind else { return None };
+        t.runs.iter().find(|r| (r.start, r.end) == (at.0, at.1))?.style.fills.as_ref()?.get(at.2)
+    }
+    fn run_saved_on(doc: &Document, id: NodeId, at: (usize, usize, usize), field: &str) -> NodeId {
+        let same = |a: &Node, b: &Node| {
+            let (p, q) = (run_paint(a, at), run_paint(b, at));
+            p.zip(q).is_some_and(|(p, q)| p.opacity == q.opacity && format!("{:?}", p.kind) == format!("{:?}", q.kind))
+                && a.bound.get(field) == b.bound.get(field)
+        };
+        let mut at_id = id;
+        for _ in 0..64 {
+            let Some(n) = doc.node(at_id) else { break };
+            let Some(src) = n.source.and_then(|s| doc.node(s)) else { break };
+            if !same(n, src) {
+                break;
+            }
+            at_id = src.id;
         }
+        at_id
+    }
+    let mut run_unfolds: Vec<(NodeId, (usize, usize, usize), f32)> = Vec::new();
+    for n in doc.nodes().filter(|n| matches!(n.kind, NodeKind::Text(_)) && !n.bound.is_empty()) {
+        for (field, var) in &n.bound {
+            let Some(at) = run_binding(field) else { continue };
+            let saved = run_saved_on(doc, n.id, at, field);
+            if let Some(VariableValue::Color(c)) = doc.variables.resolve(var, &doc.modes_for(saved))
+                && c.a < 1.0
+            {
+                run_unfolds.push((n.id, at, c.a));
+            }
+        }
+    }
+    for (id, (start, end, j), a) in run_unfolds {
+        let Ok(n) = doc.get_mut(id) else { continue };
+        let NodeKind::Text(t) = &mut n.kind else { continue };
+        let run = t.runs.iter_mut().find(|r| (r.start, r.end) == (start, end));
+        unfold(run.and_then(|r| r.style.fills.as_mut()).and_then(|f| f.get_mut(j)), a);
     }
     doc.take_dirty();
     doc.mark_dirty(pending);
 }
 
-/// Settle imported paint colours before the document is first shown. Other bindings can affect
-/// layout or component structure, which must be resolved through the normal edit pipeline.
+/// The run and paint a binding of the characters' own fill names: `runs/<start>-<end>/fills/<i>/color`
+/// (char indices of the run, end exclusive) → (start, end, i).
+pub(crate) fn run_binding(field: &str) -> Option<(usize, usize, usize)> {
+    let digits = |x: &str| (!x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())).then(|| x.parse::<usize>().ok()).flatten();
+    let rest = field.strip_prefix("runs/")?;
+    let (range, rest) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let i = rest.strip_prefix("fills/")?.strip_suffix("/color")?;
+    let (start, end, i) = (digits(start)?, digits(end)?, digits(i)?);
+    (start < end).then_some((start, end, i))
+}
+
+/// After an edit of `n`'s characters (from `old`), move each binding of a run's own paint to the
+/// range its run has now: positions before the edited chars stay, those after shift by what the
+/// edit added or removed, and a run the edit typed into grows with it. A binding whose run isn't
+/// found there with the paint it had (deleted, split, merged) is dropped, so it never colours
+/// another run.
+pub(crate) fn follow_run_bindings(n: &mut Node, old: &figcraft_doc::TextData) {
+    let NodeKind::Text(t) = &n.kind else { return };
+    let (a, b): (Vec<char>, Vec<char>) = (old.characters.chars().collect(), t.characters.chars().collect());
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a.iter().rev().zip(b.iter().rev()).take(a.len().min(b.len()) - prefix).take_while(|(x, y)| x == y).count();
+    // Old chars `prefix..a.len() - suffix` became new chars `prefix..b.len() - suffix`.
+    let tail = a.len() - suffix;
+    let at = |x: usize| if x <= prefix { x } else if x >= tail { x + b.len() - a.len() } else { prefix };
+    let paint = |td: &figcraft_doc::TextData, (s, e, i): (usize, usize, usize)| {
+        td.runs.iter().find(|r| (r.start, r.end) == (s, e))?.style.fills.as_ref()?.get(i).cloned()
+    };
+    let moved: Vec<(String, Option<String>)> = n
+        .bound
+        .keys()
+        .filter_map(|k| Some((k, run_binding(k)?)))
+        .map(|(k, (s, e, i))| {
+            let to = (at(s), at(e), i);
+            let kept = to.0 < to.1 && paint(old, (s, e, i)).is_some_and(|p| paint(t, to).is_some_and(|q| q == p));
+            (k.clone(), kept.then(|| format!("runs/{}-{}/fills/{i}/color", to.0, to.1)))
+        })
+        .collect();
+    let mut taken = Vec::new();
+    for (k, _) in &moved {
+        if let Some(v) = n.bound.remove(k) {
+            taken.push(v);
+        }
+    }
+    for ((_, to), v) in moved.into_iter().zip(taken) {
+        if let Some(to) = to {
+            n.bound.insert(to, v);
+        }
+    }
+}
+
+/// The colour of paint `i` of the run `start..end`'s own fills (`None`: no such run or paint).
+fn run_color(n: &Node, (start, end, i): (usize, usize, usize)) -> Option<String> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let run = t.runs.iter().find(|r| (r.start, r.end) == (start, end))?;
+    Some(format!("{:?}", run.style.fills.as_ref()?.get(i)?.kind))
+}
+
+/// Write bound colours into the characters' own fills (a run's paint that isn't there stays out),
+/// only when they change, so unchanged layers stay shared.
+fn apply_run_bindings(doc: &mut Document, id: NodeId, sets: &[((usize, usize, usize), Color)]) {
+    let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind) else { return };
+    let mut runs = t.runs.clone();
+    for ((start, end, i), c) in sets {
+        let Some(p) = runs.iter_mut().find(|r| (r.start, r.end) == (*start, *end)).and_then(|r| r.style.fills.as_mut()?.get_mut(*i)) else {
+            continue;
+        };
+        if matches!(p.kind, PaintKind::Solid { .. }) {
+            p.kind = PaintKind::Solid { color: *c };
+        }
+    }
+    if matches!(doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(t)) if t.runs != runs)
+        && let Ok(n) = doc.get_mut(id)
+        && let NodeKind::Text(t) = &mut n.kind
+    {
+        t.runs = runs;
+    }
+}
+
+/// Settle imported bound values before the document is first shown (an instance's copies carry
+/// the values cached for its main's modes, not its own).
 pub(crate) fn apply_paint_bindings_on_load(doc: &mut Document) {
+    // Settle every bound value but sizes (which would resize
+    // children by their constraints) and component properties (settled after this), without a
+    // relayout: the saved positions are the ones the file's own modes laid out.
+    const SIZES: &[&str] = &["width", "height", "w", "h", "minWidth", "maxWidth", "minHeight", "maxHeight"];
     let pending = doc.take_dirty();
     apply_bindings_matching(doc, None, |field| {
-        super::lists::list_binding(field).is_some_and(|(list, _, prop)| {
-            matches!(list, super::lists::BoundList::Fills | super::lists::BoundList::Strokes)
-                && (prop == "color" || super::lists::stop_binding(prop).is_some())
-        })
+        field != "background" && !SIZES.contains(&field) && !field.starts_with(crate::components::PROP_BINDING)
     });
     doc.take_dirty();
     doc.mark_dirty(pending);
@@ -1484,6 +1639,7 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
         let mut paint_sets: Vec<(bool, usize, Option<usize>, Color)> = Vec::new();
         let mut grid_sets: Vec<(usize, String, f64)> = Vec::new();
         let mut prop_sets: Vec<(String, VariableValue)> = Vec::new();
+        let mut run_sets: Vec<((usize, usize, usize), Color)> = Vec::new();
         for (field, var) in binds {
             if !include(&field) {
                 continue;
@@ -1507,6 +1663,13 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
                     (BoundList::Effects, _) => effect_sets.push((i, prop.to_string(), val)),
                     (BoundList::Grids, VariableValue::Number(x)) => grid_sets.push((i, prop.to_string(), *x)),
                     _ => {}
+                }
+                continue;
+            }
+            // A paint of the characters' own fills.
+            if let Some(at) = run_binding(&field) {
+                if let VariableValue::Color(c) = val {
+                    run_sets.push((at, c));
                 }
                 continue;
             }
@@ -1560,6 +1723,9 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
         }
         if !prop_sets.is_empty() {
             super::component::apply_prop_bindings(doc, id, &prop_sets);
+        }
+        if !run_sets.is_empty() {
+            apply_run_bindings(doc, id, &run_sets);
         }
     }
 }

@@ -458,6 +458,11 @@ struct Exporter<'d> {
     set_ids: BTreeMap<&'d str, u32>,
     var_ids: BTreeMap<&'d str, u32>,
     mode_ids: BTreeMap<(&'d str, &'d str), u32>,
+    /// Set while an instance's layers are read: their text style links are decided at the
+    /// instance's scale, once it is known.
+    keep_text_links: bool,
+    /// Instance → the scale factor it was written with.
+    factors: BTreeMap<NodeId, f64>,
     warnings: Vec<String>,
 }
 
@@ -470,6 +475,8 @@ struct Bound {
     stops: BTreeMap<(bool, usize, usize), Kv<'static>>,
     effects: BTreeMap<(usize, &'static str), Kv<'static>>,
     grids: BTreeMap<(usize, &'static str), Kv<'static>>,
+    /// The characters' own paints: (run start, run end, paint index) → variable.
+    runs: BTreeMap<(usize, usize, usize), Kv<'static>>,
     entries: Vec<Kv<'static>>,
 }
 
@@ -499,6 +506,8 @@ impl<'d> Exporter<'d> {
             set_ids: BTreeMap::new(),
             var_ids: BTreeMap::new(),
             mode_ids: BTreeMap::new(),
+            keep_text_links: false,
+            factors: BTreeMap::new(),
             warnings: Vec::new(),
         }
     }

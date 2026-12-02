@@ -1,7 +1,7 @@
 use super::common::{export_setting, layout_grid, outlined, prop_type, variant_pairs};
 use super::{
     AUX, AutoLayout, BoolOp, Bound, ContentAlign, CrossAlign, Exporter, Fields, HConstraint, Kv, LAYERS, LayoutMode, MAX_DEPTH, MainAlign, MaskType,
-    Node, NodeId, NodeKind, STASH, Sizing, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing, guid, int, matrix, o, position,
+    LetterSpacing, LineHeight, Node, NodeId, NodeKind, STASH, StyleKind, TextStyle, Sizing, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing, guid, int, matrix, o, position,
     root_fields, s, u, xy,
 };
 
@@ -112,7 +112,8 @@ impl<'d> Exporter<'d> {
             NodeKind::Star { count, inner_ratio } => f.extend([("count", u(*count)), ("starInnerScale", fl(*inner_ratio))]),
             NodeKind::Vector { network } => self.vector(n, network, f),
             NodeKind::Text(td) => {
-                self.text(td, &n.fills, f);
+                let runs = self.run_bound(n);
+                self.text(td, &n.fills, &runs, f);
                 if let Some(path) = on_path {
                     // Text on a path has no box to align in: it is written as top, which is how it draws.
                     if let Some(entry) = f.iter_mut().find(|(k, _)| *k == "textAlignVertical") {
@@ -307,6 +308,15 @@ impl<'d> Exporter<'d> {
         ];
         for (key, id, fits) in links {
             let Some(id) = id else { continue };
+            // Figma shows a linked text style's values whatever the layer's own fonts and sizes
+            // say: a layer that differs from its style is written without the link.
+            if key == "styleIdForText"
+                && !self.keep_text_links
+                && let NodeKind::Text(td) = &n.kind
+                && !self.text_fits_style(&td.style, id, 1.0)
+            {
+                continue;
+            }
             match self.style_ids.get(id.as_str()).filter(|_| fits) {
                 Some(local) => f.push((key, o(vec![("guid", guid(LAYERS, *local))]))),
                 None => self.warn("links to shared styles that aren't in the document were left out (their layers keep the values)"),
@@ -334,6 +344,22 @@ impl<'d> Exporter<'d> {
         if !n.plugin_data.is_empty() {
             self.warn("plugin data was left out");
         }
+    }
+
+    /// Whether `style` (a layer's text) is what the text style `id` gives at the scale `k`: the
+    /// font, its size, the line height and the letter spacing. A style that isn't there fits.
+    pub(super) fn text_fits_style(&self, style: &TextStyle, id: &str, k: f64) -> bool {
+        let Some(StyleKind::Text { style: shared, .. }) = self.doc.styles.iter().find(|s| s.id == id).map(|s| &s.kind) else { return true };
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0);
+        let line = match (style.line_height, shared.line_height) {
+            (LineHeight::Pixels(a), LineHeight::Pixels(b)) => near(a, b * k),
+            (a, b) => a == b,
+        };
+        let spacing = match (style.letter_spacing, shared.letter_spacing) {
+            (LetterSpacing::Pixels(a), LetterSpacing::Pixels(b)) => near(a, b * k),
+            (a, b) => a == b,
+        };
+        style.font_family == shared.font_family && style.font_style == shared.font_style && near(style.font_size, shared.font_size * k) && line && spacing
     }
 
     /// The variable modes layer (or page) `n` sets for what is in it.

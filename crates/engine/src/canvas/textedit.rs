@@ -190,8 +190,11 @@ fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool
     let before = ds.doc.clone();
     let doc = ds.doc_mut();
     let n = doc.get_mut(te.id)?;
+    let runs_bound = n.bound.keys().any(|k| crate::cmd::styles::run_binding(k).is_some());
     let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::Other("not a text layer".into())) };
     let derived_before = crate::cmd::props::text_layer_name(&t.characters);
+    // Bindings of the characters' own paints name their run's range: they follow the edit.
+    let text_before = runs_bound.then(|| t.clone());
     if !f(t, &mut te) {
         return Ok(false);
     }
@@ -201,6 +204,9 @@ fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool
     let derived_after = crate::cmd::props::text_layer_name(&t.characters);
     te.caret = te.caret.min(len);
     te.anchor = te.anchor.min(len);
+    if let Some(old) = &text_before {
+        crate::cmd::styles::follow_run_bindings(n, old);
+    }
     // The layer's name follows the characters while it is the name they derive, so the Layers
     // panel keeps up with what the canvas shows; a name the author typed is left alone.
     if crate::cmd::props::text_name_is_derived(&n.name, derived_before.as_ref()) {

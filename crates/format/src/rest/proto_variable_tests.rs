@@ -155,6 +155,36 @@ fn variables_collections_modes_aliases_and_scopes() {
     }
 }
 
+/// `variable` at `percent` opacity, as the `.fig` reader writes a `COMPOSE_COLOR` value.
+fn composed(variable: &str, percent: f64) -> Value {
+    json!({"type": "EXPRESSION", "value": {"expressionFunction": "COMPOSE_COLOR", "expressionArguments": [
+        {"type": "ALIAS", "value": alias(variable)}, {"type": "FLOAT", "value": percent}]}, "resolvedType": "COLOR"})
+}
+
+#[test]
+fn composed_colours_import_as_a_variable_at_an_opacity() {
+    const BORDER: &str = "VariableID:1:9";
+    let mut vars = variables_json();
+    let colour = |values: Value| json!({"name": "c", "variableCollectionId": THEME, "resolvedType": "COLOR", "valuesByMode": values});
+    vars["meta"]["variables"][BORDER] = colour(json!({"1:0": alias(BRAND), "1:1": composed(BRAND, 10.0)}));
+    // Not a colour, a variable that isn't there, an opacity out of range.
+    vars["meta"]["variables"]["VariableID:1:10"] = colour(json!({"1:0": alias(BRAND), "1:1": composed(SPACE, 10.0)}));
+    vars["meta"]["variables"]["VariableID:1:11"] = colour(json!({"1:0": alias(BRAND), "1:1": composed("VariableID:9:9", 10.0)}));
+    vars["meta"]["variables"]["VariableID:1:12"] = colour(json!({"1:0": alias(BRAND), "1:1": composed(BRAND, 250.0)}));
+    let (doc, _) = import_with(&file_json(), Some(&vars), &no_images).unwrap();
+    let vars = &doc.variables;
+    let dark = |id: &str| vars.get(id).unwrap().values.get("1:1").cloned();
+    assert_eq!(dark(BORDER), Some(VariableValue::ColorAlpha { variable: BRAND.into(), opacity: 0.1 }));
+    // Dark is the default mode: blue at 10%.
+    let VariableValue::Color(c) = vars.resolve(BORDER, &Default::default()).unwrap() else { panic!() };
+    assert!(c.b > 0.99 && c.r < 0.01 && (c.a - 0.1).abs() < 1e-6, "{c:?}");
+    assert_eq!(dark("VariableID:1:12"), Some(VariableValue::ColorAlpha { variable: BRAND.into(), opacity: 1.0 }));
+    // A source that can't be read leaves the mode to take the default's value, like a bad alias.
+    for id in ["VariableID:1:10", "VariableID:1:11"] {
+        assert!(!matches!(dark(id), Some(VariableValue::ColorAlpha { .. })), "{id}: {:?}", dark(id));
+    }
+}
+
 #[test]
 fn bound_variables_and_explicit_modes() {
     let (doc, warnings) = import_with(&file_json(), Some(&variables_json()), &no_images).unwrap();

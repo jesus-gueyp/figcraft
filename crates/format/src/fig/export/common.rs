@@ -185,7 +185,7 @@ pub(super) fn scope_name(scope: &str) -> Option<&'static str> {
 }
 
 /// The empty value of a field only written when set (an override clears it with this).
-fn unset(key: &str) -> Option<Kv<'static>> {
+pub(super) fn unset(key: &str) -> Option<Kv<'static>> {
     Some(match key {
         "styleIdForFill" | "styleIdForStrokeFill" | "styleIdForEffect" | "styleIdForGrid" | "styleIdForText" => {
             o(vec![("guid", guid(u32::MAX, u32::MAX))])
