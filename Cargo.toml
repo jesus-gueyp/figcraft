@@ -227,3 +227,37 @@ winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457
 # craft-libs' vendored krilla 0.8.2: decoded PNGs are capped at 1 GiB and reserved fallibly, and a
 # panic while drawing unwinds without aborting.
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "d00725a7ad5f9aeecf32686d600ea4ba376b83ed" }
+
+# pos-parity: build against the local craft-libs fork (branch pos-parity).
+[patch."https://github.com/storytold/craft-libs"]
+craft-color-transform = { path = "../craft-libs/crates/color-transform" }
+craft-control = { path = "../craft-libs/crates/control" }
+craft-develop = { path = "../craft-libs/crates/develop" }
+craft-docpath = { path = "../craft-libs/crates/docpath" }
+craft-fig = { path = "../craft-libs/crates/fig" }
+craft-figcraft-format = { path = "../craft-libs/crates/figcraft-format" }
+craft-figma-rest = { path = "../craft-libs/crates/figma-rest" }
+craft-font-catalog = { path = "../craft-libs/crates/font-catalog" }
+craft-font-store = { path = "../craft-libs/crates/font-store" }
+craft-geom = { path = "../craft-libs/crates/geom" }
+craft-gif = { path = "../craft-libs/crates/gif" }
+craft-host = { path = "../craft-libs/crates/host" }
+craft-i18n = { path = "../craft-libs/crates/i18n" }
+craft-image-codecs = { path = "../craft-libs/crates/image-codecs" }
+craft-jpeg = { path = "../craft-libs/crates/jpeg" }
+craft-keymap = { path = "../craft-libs/crates/keymap" }
+craft-menu = { path = "../craft-libs/crates/menu" }
+craft-pdf = { path = "../craft-libs/crates/pdf" }
+craft-penpot = { path = "../craft-libs/crates/penpot" }
+craft-raw = { path = "../craft-libs/crates/raw" }
+craft-settings = { path = "../craft-libs/crates/settings" }
+craft-sketch = { path = "../craft-libs/crates/sketch" }
+craft-svg = { path = "../craft-libs/crates/svg" }
+craft-theme = { path = "../craft-libs/crates/theme" }
+craft-ui = { path = "../craft-libs/crates/ui" }
+craft-update = { path = "../craft-libs/crates/update" }
+craft-vectordrawable = { path = "../craft-libs/crates/vectordrawable" }
+craft-window = { path = "../craft-libs/crates/window" }
+craft-xml = { path = "../craft-libs/crates/xml" }
+craft-zip = { path = "../craft-libs/crates/zip" }
+krilla = { path = "../craft-libs/vendor/krilla" }
