@@ -176,6 +176,10 @@ struct Moved {
     styles: BTreeMap<String, String>,
     vars: BTreeMap<String, String>,
     colls: BTreeMap<String, String>,
+    /// Instances inside instances that follow their main ([`derived_nested`]), found before the
+    /// swap re-pointed the layers they mirror: they show local mains until the rebuild after the
+    /// command, and are no use of them.
+    derived: BTreeSet<NodeId>,
 }
 
 /// Whether layer `id` is the document's own (not in the library store).
@@ -312,16 +316,52 @@ fn remap_swap_values(doc: &mut Document, inst: NodeId, moved: &Moved) {
     }
 }
 
+/// Whether `n`, a layer inside an instance, shows another main than the layer of the main it
+/// mirrors: a swap stored as an override. A nested instance that follows its main, or whose main
+/// an instance-swap property drives, is derived from the copy once the instance holding it is
+/// re-pointed; pointing it directly would record "component" and "props" overrides on it and
+/// cut it from its main and its property bindings.
+fn swapped_nested(doc: &Document, n: &figcraft_doc::Node) -> bool {
+    let NodeKind::Instance { component, .. } = &n.kind else { return false };
+    let Some(mirrored) = n.source.and_then(|s| doc.node(s)) else { return true };
+    // The binding sits on the layer of the main (the instance's layers carry none of their own),
+    // further down the chain of mirrored layers when instances nest.
+    let mut layer = Some(n);
+    for _ in 0..64 {
+        let Some(l) = layer else { break };
+        if l.prop_refs.contains_key("mainComponent") {
+            return false;
+        }
+        layer = l.source.and_then(|s| doc.node(s));
+    }
+    !matches!(&mirrored.kind, NodeKind::Instance { component: c, .. } if c == component)
+}
+
+/// Whether `n` is an instance inside an instance that just follows its main: not swapped there
+/// and holding no props override of its own. Its main and swap values are derived when the
+/// instance holding it rebuilds, so a swap neither re-points nor counts it.
+fn derived_nested(doc: &Document, n: &figcraft_doc::Node) -> bool {
+    matches!(n.kind, NodeKind::Instance { .. }) && inside_instance(doc, n.id) && !swapped_nested(doc, n) && !n.overrides.contains("props")
+}
+
 /// Point the document's instances of moved mains at their copies, keeping props and overrides.
-/// With `src.local`, instances inside instances too (a nested swap is stored as the nested
-/// instance showing another main than its layer in the main does), and every instance's swap
+/// With `src.local`, instances inside instances that were swapped there too (a nested swap is stored
+/// as the nested instance showing another main than its layer in the main does), and every instance's swap
 /// values; the swap properties' definitions on local components follow as well.
-fn repoint_instances(doc: &mut Document, src: &Source, moved: &Moved) -> Result<()> {
+fn repoint_instances(doc: &mut Document, src: &Source, moved: &mut Moved) -> Result<()> {
     let store = doc.library_store();
+    if src.local {
+        moved.derived = doc.nodes().filter(|n| outside(doc, store, n.id) && derived_nested(doc, n)).map(|n| n.id).collect();
+    }
+    let derived = &moved.derived;
     let instances: Vec<(NodeId, Option<NodeId>)> = doc
         .nodes()
         .filter(|n| outside(doc, store, n.id) && (src.local || !inside_instance(doc, n.id)))
         .filter_map(|n| match &n.kind {
+            // Inside an instance only a swap made there is re-pointed (and a props override
+            // remapped); the rest follows its main, which the rebuild derives from the copy.
+            NodeKind::Instance { .. } if derived.contains(&n.id) => None,
+            NodeKind::Instance { .. } if inside_instance(doc, n.id) && !swapped_nested(doc, n) => Some((n.id, None)),
             NodeKind::Instance { component, .. } => Some((n.id, moved.mains.get(component).copied())),
             _ => None,
         })
@@ -461,7 +501,7 @@ fn extended_names(doc: &Document, src: &Source) -> Vec<String> {
 fn repoint(doc: &mut Document, to: &PublishedLibrary, mut src: Source) -> Result<(Swapped, Moved)> {
     let mut out = Swapped::default();
     let mut moved = import_components(doc, to, &mut src, &mut out)?;
-    repoint_instances(doc, &src, &moved)?;
+    repoint_instances(doc, &src, &mut moved)?;
     let (assets, colls, remote) = import_assets(doc, to, &src, &mut out);
     (moved.styles, moved.vars, moved.colls) = (assets.styles, assets.vars, assets.colls);
     rewrite_links(doc, &src, &moved, &colls, &remote);
@@ -591,10 +631,11 @@ struct Uses {
 }
 
 impl Uses {
-    fn collect(doc: &Document) -> Self {
+    fn collect(doc: &Document, derived: &BTreeSet<NodeId>) -> Self {
         let mut uses = Uses::default();
         for n in doc.nodes() {
             match &n.kind {
+                NodeKind::Instance { .. } if derived.contains(&n.id) => {}
                 NodeKind::Instance { component, props } => {
                     uses.components.entry(*component).or_default().push(n.id);
                     for c in swap_props(doc, *component).iter().filter_map(|k| props.get(k).and_then(id_of)) {
@@ -653,7 +694,7 @@ fn component_referenced(doc: &Document, uses: &Uses, gone: &BTreeSet<NodeId>, ro
 /// styles, variables, and collections left with no variable and no extension. Returns their names.
 fn remove_moved(doc: &mut Document, moved: &Moved) -> Result<Vec<String>> {
     let mut removed = Vec::new();
-    let uses = Uses::collect(doc);
+    let uses = Uses::collect(doc, &moved.derived);
     // The layers and styles this removes: what only they referenced goes too.
     let (mut gone_nodes, mut gone_styles) = (BTreeSet::new(), BTreeSet::new());
     for root in moved.roots.keys().copied().collect::<Vec<_>>() {
