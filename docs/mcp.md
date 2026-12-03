@@ -1235,6 +1235,19 @@ most when it can't be reached).
   dropped: [`from`'s copies nothing used before the swap, which it removed rather than moved: a
   component imported but not placed, or whose instances were deleted; a variable imported but not
   bound], removed (nothing of `from` was left, so it was removed)}`.
+- `library.swapLocal {to, match?, removeLocal?}` re-points this file's own components, styles,
+  variables and collections to the copies in the enabled library `to`: for a module file copied
+  from the big file the library publishes, whose local assets share the library's keys. `match`
+  is `"id"` (default: the library asset with the local asset's id) or `"name"` (components by
+  name, styles by name and type, variables by collection, name and type). Instances of a matched
+  main move to the library's copy with their overrides, those nested in other local mains and
+  those inside instances too, as do instance swap property values and the defaults and preferred
+  values of local instance swap properties; style links, variable bindings, variable modes and the
+  variables local styles bind follow. `removeLocal` (default false) then removes the matched local
+  components, styles, variables and collections nothing references any more; unmatched or
+  still-referenced ones stay. One undo step → `{components, styles, variables (moved), unmatched:
+  [names still local: every local component, variant, style, variable and collection `to` has no
+  counterpart for, used or not], removed: [names of the local assets removed]}`.
 
 ### Overrides and variants
 

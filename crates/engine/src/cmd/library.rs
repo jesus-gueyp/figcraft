@@ -72,6 +72,13 @@ pub fn specs() -> Vec<CommandSpec> {
             swap_cmd
         ),
         spec!(
+            "library.swapLocal",
+            "Swap local assets to a library",
+            "{to (an enabled library: id, name or path), match? (\"id\" (default): the library's asset with the same id as the local one, as in a library published from a copy of this file; \"name\": the same name (styles and variables by type, variables by collection too)), removeLocal? (default false: afterwards remove the local components, styles, variables and collections that moved and nothing references any more)}  re-points this file's own components, styles and variables to the library's copies: instances (also those nested in other local components or inside instances, keeping their overrides), instance swap properties, style links, bindings and variable modes → {components, styles, variables (how many moved), unmatched: [names still local: the local components, variants, styles, variables and collections the library has no counterpart for], removed: [names of the local ones removed]}",
+            true,
+            swap_local_cmd
+        ),
+        spec!(
             "library.remove",
             "Remove library",
             "{id (library id, name or path)}  (copies still in use stay; unused ones are dropped)",
@@ -602,6 +609,21 @@ fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(
         json!({"components": r.components, "styles": r.styles, "variables": r.variables, "unmatched": r.unmatched, "dropped": r.dropped, "removed": r.removed}),
     )
+}
+
+fn swap_local_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.swapLocal";
+    let by_name = match get(p, "match") {
+        None => false,
+        Some(Value::String(m)) if m == "id" => false,
+        Some(Value::String(m)) if m == "name" => true,
+        Some(Value::String(other)) => return Err(bad(cmd, format!("`match` is \"id\" or \"name\", not \"{other}\""))),
+        Some(other) => return Err(bad(cmd, format!("`match` is \"id\" or \"name\", not {other}"))),
+    };
+    let to = req_string(cmd, p, "to")?;
+    let (_, lib) = library(s, cmd, &json!({"library": to}))?;
+    let r = crate::library_swap::swap_local(s.doc_mut()?, &lib, by_name, boolean(p, "removeLocal").unwrap_or(false))?;
+    Ok(json!({"components": r.components, "styles": r.styles, "variables": r.variables, "unmatched": r.unmatched, "removed": r.removed}))
 }
 
 fn assets_json(lib: &PublishedLibrary) -> Value {
