@@ -49,7 +49,7 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
             comps.insert(c);
             continue;
         };
-        if b == n {
+        if b == n || only_moved_asset(doc, b, n) {
             continue;
         }
         match patchable(doc, b, n) {
@@ -90,7 +90,22 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
     }
     // 3. Instances of changed components follow; an instance inside another component makes that
     //    one change too.
+    #[cfg(test)]
+    if !comps.is_empty() {
+        REBUILT.with(|c| c.set(c.get() + 1));
+    }
     rebuild_instances(doc, &comps);
+}
+
+/// Whether `n` is the component asset `b` moved: a component or set outside every other component
+/// and instance whose parent and position differ, nothing else. Moving a main (to another page, a
+/// section, the library store) changes nothing its instances show.
+fn only_moved_asset(doc: &Document, b: &Node, n: &Node) -> bool {
+    let root = matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. })
+        && doc.ancestors(n.id).iter().filter_map(|a| doc.node(*a)).all(|a| !matches!(a.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. } | NodeKind::Instance { .. }));
+    // A variant leaving its set changes its instances' default name: rebuild those.
+    let left_set = b.parent.and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. }));
+    root && !left_set && Node { parent: b.parent, transform: b.transform, ..n.clone() } == *b
 }
 
 /// Slot content changes: layers added, removed or reordered in a slot become the instance's own.
@@ -203,6 +218,8 @@ thread_local! {
     pub(crate) static FULL_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: edits carried to the copies without rebuilding instances.
     pub(crate) static PATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: edits that rebuilt instances.
+    pub(crate) static REBUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

@@ -762,3 +762,29 @@ fn exposed_nested_instances_show_their_properties_on_instances() {
     assert!(s.execute("component.exposeInstance", &json!({"id": inested})).is_err());
     assert!(s.execute("component.exposeInstance", &json!({"id": shape})).is_err());
 }
+
+/// Moving a main to another page changes nothing its instances show: they are not rebuilt (which
+/// would clear what a rebuild can't restore) and their layers are byte-equal.
+#[test]
+fn moving_a_main_to_another_page_leaves_its_instances_alone() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Button"})));
+    ex(&mut s, "text.create", json!({"text": "OK", "x": 10, "y": 10, "parent": f, "props": {"name": "Label"}}));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 200})));
+    let layers = |s: &Session| -> Vec<String> {
+        let doc = s.doc().unwrap();
+        doc.subtree(inst).iter().map(|i| serde_json::to_string(doc.node(*i).unwrap()).unwrap()).collect()
+    };
+    let before = layers(&s);
+    let page = idv(&ex(&mut s, "page.add", json!({"name": "Parking"})));
+    let rebuilt = super::patch::REBUILT.with(std::cell::Cell::get);
+    ex(&mut s, "object.moveToPage", json!({"ids": [main], "page": page}));
+    assert_eq!(s.doc().unwrap().page_of(main), Some(page), "the main moved");
+    assert_eq!(super::patch::REBUILT.with(std::cell::Cell::get), rebuilt, "no instance was rebuilt");
+    assert_eq!(layers(&s), before);
+    healthy(&s);
+    // An edit of the moved main still reaches its instances.
+    ex(&mut s, "node.set", json!({"id": main, "props": {"fill": "#00ff00"}}));
+    assert_eq!(fill(&s, inst), "00FF00");
+}

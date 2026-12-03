@@ -58,7 +58,7 @@ pub(crate) use instances::copy_group;
 pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, sync_instance};
 pub use patch::sync_after_edit;
 #[cfg(test)]
-pub(crate) use patch::{FULL_REBUILD, PATCHED};
+pub(crate) use patch::{FULL_REBUILD, PATCHED, REBUILT};
 #[cfg(test)]
 use rebase::RebaseSources;
 pub use rebase::{MainPaths, rebase_instance, rebase_instance_with};
