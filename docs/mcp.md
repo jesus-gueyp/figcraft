@@ -1235,19 +1235,34 @@ most when it can't be reached).
   dropped: [`from`'s copies nothing used before the swap, which it removed rather than moved: a
   component imported but not placed, or whose instances were deleted; a variable imported but not
   bound], removed (nothing of `from` was left, so it was removed)}`.
-- `library.swapLocal {to, match?, removeLocal?}` re-points this file's own components, styles,
-  variables and collections to the copies in the enabled library `to`: for a module file copied
-  from the big file the library publishes, whose local assets share the library's keys. `match`
-  is `"id"` (default: the library asset with the local asset's id) or `"name"` (components by
-  name, styles by name and type, variables by collection, name and type). Instances of a matched
-  main move to the library's copy with their overrides, those nested in other local mains and
-  those inside instances too, as do instance swap property values and the defaults and preferred
-  values of local instance swap properties; style links, variable bindings, variable modes and the
-  variables local styles bind follow. `removeLocal` (default false) then removes the matched local
-  components, styles, variables and collections nothing references any more; unmatched or
-  still-referenced ones stay. One undo step → `{components, styles, variables (moved), unmatched:
-  [names still local: every local component, variant, style, variable and collection `to` has no
-  counterpart for, used or not], removed: [names of the local assets removed]}`.
+- `library.swapLocal {to, match?, removeLocal?}` moves this file's own components, styles,
+  variables and collections to the enabled library `to`: for a module file copied from the big
+  file the library publishes, whose local assets share the library's keys. `match` is `"id"`
+  (default) or `"name"` (components by name, styles by name and type, variables by collection,
+  name and type). By id the matched assets (same id and, ids being per-file counters, the same
+  name and kind: a component's name, a style's name and type, a variable's name, type and
+  collection name, a collection's name) are adopted in place: they already are the library's,
+  so each component (and set) moves, keeping its layer ids, into the library store, and each
+  style, variable and collection becomes a record of the library's under its own id. No instance,
+  link, binding or property is touched, so nothing rebuilds, and a later `library.acceptUpdates`
+  updates the adopted assets like any copy. An asset is adopted only when everything it uses is
+  the library's already or adopted too; a component using a local style, variable, collection or
+  component the library lacks, or whose interactions set a local variable or variable mode or
+  lead to a layer outside the library's assets, stays local, and is listed in `unmatched` with
+  the reason (for example `component Card (uses local style Mine)`). An adopted asset whose
+  content differs from the library's is recorded as an old version, so `library.updates` lists it
+  and `library.acceptUpdates` brings it in line with the library (an adopted component nothing
+  shows is then pruned like any library copy). By name, instances of a matched main move to
+  the library's copy with their overrides, those nested in other local mains and those inside
+  instances too, as do instance swap property values and the defaults and preferred values of
+  local instance swap properties; style links, variable bindings, variable modes and the
+  variables local styles bind follow. `removeLocal` (default false) only applies to
+  `match: "name"`: it then removes the matched local components, styles, variables and
+  collections nothing references any more (unmatched or still-referenced ones stay); by id
+  nothing local is left, so `removed` is always empty. One undo step → `{components, styles,
+  variables (moved or adopted), unmatched: [names still local: every local component, variant,
+  style, variable and collection `to` has no counterpart for or that uses a local asset, used or
+  not], removed: [names of the local assets removed]}`.
 
 ### Overrides and variants
 

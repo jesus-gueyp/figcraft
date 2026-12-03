@@ -373,7 +373,7 @@ fn used_variables(doc: &Document, roots: &[NodeId]) -> (BTreeSet<VariableId>, BT
 }
 
 /// Whether asset `root` is the same in two snapshots (its position on the page aside).
-fn same_asset(a: &Document, b: &Document, root: NodeId) -> bool {
+pub(crate) fn same_asset(a: &Document, b: &Document, root: NodeId) -> bool {
     let (sa, sb) = (a.subtree(root), b.subtree(root));
     sa == sb
         && sa.iter().all(|i| match (a.node(*i), b.node(*i)) {
@@ -799,12 +799,26 @@ fn copy_images(doc: &mut Document, src: &Document, hashes: &BTreeSet<String>) {
 }
 
 /// The record of library `lid`'s `key` among `records` whose copy `exists`.
-fn record_of(records: &[ImportedRecord], lid: &str, key: &str, exists: impl Fn(&str) -> bool) -> Option<ImportedRecord> {
+pub(crate) fn record_of(records: &[ImportedRecord], lid: &str, key: &str, exists: impl Fn(&str) -> bool) -> Option<ImportedRecord> {
     records.iter().find(|r| r.library == lid && r.key == key && exists(&r.local)).cloned()
 }
 
+/// The version of library `lib`'s component `key`, the library's own when it has no entry for it.
+pub(crate) fn component_version(lib: &PublishedLibrary, key: NodeId) -> u64 {
+    lib.manifest.component(key).map_or(lib.manifest.version, |a| a.version)
+}
+
+/// Add or replace the record of a component copy (by its library and key).
+pub(crate) fn set_component_record(doc: &mut Document, rec: ImportedComponent) {
+    let libs = doc.libraries_mut();
+    match libs.components.iter_mut().find(|r| r.library == rec.library && r.key == rec.key) {
+        Some(r) => *r = rec,
+        None => libs.components.push(rec),
+    }
+}
+
 /// Add or replace the record of `rec`'s library asset.
-fn set_record(records: &mut Vec<ImportedRecord>, rec: ImportedRecord) {
+pub(crate) fn set_record(records: &mut Vec<ImportedRecord>, rec: ImportedRecord) {
     match records.iter_mut().find(|r| r.library == rec.library && r.key == rec.key) {
         Some(r) => *r = rec,
         None => records.push(rec),
@@ -820,7 +834,7 @@ fn local_key(lid: &str, key: &str, taken: impl Fn(&str) -> bool) -> String {
 /// Where library `lib`'s style, variable or collection `key` (at `version`) comes from: when `lib`
 /// has it from another library this file links too, that library, its key and version there, so the
 /// copy is that library's (one copy, bound, following its modes: #2414); else `lib` itself.
-fn origin<'a>(doc: &Document, lib: &'a PublishedLibrary, theirs: &'a [ImportedRecord], key: &'a str, version: u64) -> (&'a str, &'a str, u64) {
+pub(crate) fn origin<'a>(doc: &Document, lib: &'a PublishedLibrary, theirs: &'a [ImportedRecord], key: &'a str, version: u64) -> (&'a str, &'a str, u64) {
     let linked = |id: &str| doc.libraries.enabled.iter().any(|l| l.id == id);
     match theirs.iter().find(|r| r.local == key && r.library != lib.manifest.id && linked(&r.library)) {
         Some(r) => (&r.library, &r.key, r.version),
@@ -1065,7 +1079,7 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
     let store = doc.ensure_library_store();
     let records: BTreeMap<NodeId, ImportedComponent> =
         doc.libraries.components.iter().filter(|r| r.library == lid && doc.contains(r.root)).map(|r| (r.key, r.clone())).collect();
-    let version_of = |u: NodeId| lib.manifest.component(u).map_or(lib.manifest.version, |a| a.version);
+    let version_of = |u: NodeId| component_version(lib, u);
     let write: Vec<(NodeId, Vec<NodeId>)> =
         units.iter().filter(|u| records.get(u).is_none_or(|r| update && version_of(**u) > r.version)).map(|u| (*u, src.subtree(*u))).collect();
     // Kept copies keep their ids; re-imported ones reuse them where the library layer remains.
@@ -1118,12 +1132,7 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
     for (u, sub) in &write {
         let Some(root) = map.get(u).copied() else { continue };
         let ids = sub.iter().filter_map(|i| map.get(i).map(|l| (*i, *l))).collect();
-        let rec = ImportedComponent { library: lid.clone(), key: *u, root, version: version_of(*u), ids };
-        let libs = doc.libraries_mut();
-        match libs.components.iter_mut().find(|r| r.library == lid && r.key == *u) {
-            Some(r) => *r = rec,
-            None => libs.components.push(rec),
-        }
+        set_component_record(doc, ImportedComponent { library: lid.clone(), key: *u, root, version: version_of(*u), ids });
     }
     Ok(map)
 }

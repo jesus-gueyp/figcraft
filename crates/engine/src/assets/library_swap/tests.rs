@@ -357,6 +357,13 @@ fn basics(s: &mut Session) -> NodeId {
 /// (after `trim`) published and enabled here: its asset keys equal the local ids. Returns the
 /// directory guard, the session, the library id and the Button's main.
 fn local_library(tag: &str, build: impl FnOnce(&mut Session), trim: impl FnOnce(&mut Session)) -> (Scratch, Session, String, NodeId) {
+    let (dir, s, _, lib, button) = local_library_open(tag, build, trim);
+    (dir, s, lib, button)
+}
+
+/// [`local_library`], and the library file's own session too (saved at its path), to change and
+/// publish again.
+fn local_library_open(tag: &str, build: impl FnOnce(&mut Session), trim: impl FnOnce(&mut Session)) -> (Scratch, Session, Session, String, NodeId) {
     let dir = Scratch(std::env::temp_dir().join(format!("figcraft-swaplocal-{tag}-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let (pa, pb) = (dir.0.join("a.figcraft").to_string_lossy().into_owned(), dir.0.join("lib.figcraft").to_string_lossy().into_owned());
@@ -370,7 +377,7 @@ fn local_library(tag: &str, build: impl FnOnce(&mut Session), trim: impl FnOnce(
     let lib = ex(&mut l, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
     ex(&mut l, "file.saveAs", json!({"path": pb}));
     ex(&mut s, "library.add", json!({"path": pb}));
-    (dir, s, lib, button)
+    (dir, s, l, lib, button)
 }
 
 /// The first layer of `kind` in the document, by `pick`.
@@ -393,7 +400,7 @@ fn instance_of(s: &mut Session, component: NodeId, parent: Option<NodeId>, y: u3
 }
 
 #[test]
-fn swap_local_repoints_local_usage_to_the_library_copies_by_id() {
+fn swap_local_repoints_local_usage_to_the_library_copies_by_name() {
     let (_dir, mut s, lib, button) = local_library("id", |_| {}, |_| {});
     let inst = instance_of(&mut s, button, None, 200);
     let rect = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 10, "height": 10})));
@@ -406,7 +413,7 @@ fn swap_local_repoints_local_usage_to_the_library_copies_by_id() {
     };
     let before = s.doc().unwrap().libraries.clone();
 
-    let r = ex(&mut s, "library.swapLocal", json!({"to": lib}));
+    let r = ex(&mut s, "library.swapLocal", json!({"to": lib, "match": "name"}));
     assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["variables"].as_u64()), (Some(1), Some(1), Some(1)), "{r}");
     assert_eq!((&r["unmatched"], &r["removed"]), (&json!([]), &json!([])), "{r}");
     let doc = s.doc().unwrap();
@@ -446,11 +453,17 @@ fn swap_local_matches_by_name_when_the_ids_differ() {
 
     let r = ex(&mut s, "library.swapLocal", json!({"to": lib}));
     assert_eq!(r["components"].as_u64(), Some(0), "by id, the Button has no counterpart: {r}");
+    // Style and variable ids are counters, not layer ids: the same ones, so adopted by id.
+    assert_eq!((r["styles"].as_u64(), r["variables"].as_u64()), (Some(1), Some(1)), "{r}");
+    // The file's Brand is blue and the library's green: adopted, but as an update to take.
+    let libs = &s.doc().unwrap().libraries;
+    assert_eq!((libs.styles.iter().map(|x| x.version).collect::<Vec<_>>(), libs.variables.len()), (vec![0], 1));
     assert_eq!(r["unmatched"].as_array().map(|a| a.contains(&json!("component Button"))), Some(true), "{r}");
     assert_eq!(main_of(&s, inst), button);
 
     let r = ex(&mut s, "library.swapLocal", json!({"to": lib, "match": "name"}));
-    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["variables"].as_u64()), (Some(1), Some(1), Some(1)), "{r}");
+    // The style and variable were adopted by the first call: only the Button is left to move.
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["variables"].as_u64()), (Some(1), Some(0), Some(0)), "{r}");
     assert_eq!(r["unmatched"], json!([]), "{r}");
     let doc = s.doc().unwrap();
     assert_eq!(library_of(doc, main_of(&s, inst)), Some(lib.as_str()));
@@ -634,7 +647,7 @@ fn swap_local_remove_local_deletes_only_unreferenced_matched_assets() {
     ex(&mut s, "variable.create", json!({"collection": "Local", "name": "link", "type": "color", "value": {"alias": "accent"}}));
 
     // Without removeLocal nothing is deleted.
-    let res = ex(&mut s, "library.swapLocal", json!({"to": lib}));
+    let res = ex(&mut s, "library.swapLocal", json!({"to": lib, "match": "name"}));
     assert_eq!(res["removed"], json!([]), "{res}");
     assert!(
         s.doc().unwrap().contains(button)
@@ -642,7 +655,7 @@ fn swap_local_remove_local_deletes_only_unreferenced_matched_assets() {
     );
     s.undo().unwrap();
 
-    let res = ex(&mut s, "library.swapLocal", json!({"to": lib, "removeLocal": true}));
+    let res = ex(&mut s, "library.swapLocal", json!({"to": lib, "match": "name", "removeLocal": true}));
     assert_eq!(res["removed"], json!(["component Button", "style Brand", "variable Theme/accent", "collection Theme"]), "{res}");
     assert_eq!(
         res["unmatched"],
@@ -689,4 +702,353 @@ fn swap_local_refuses_a_bad_match_and_an_unknown_library() {
     assert!(s.execute("library.swapLocal", &json!({"to": "no such library"})).is_err());
     assert!(s.execute("library.swapLocal", &json!({})).is_err());
     assert!(s.execute("library.swapLocal", &json!({"to": lib, "match": "id", "removeLocal": false})).is_ok());
+}
+
+// ---- library.swapLocal match "id": the matched local assets are adopted in place.
+
+/// The layers of `roots`' subtrees, each serialized whole: what must not change when a main moves.
+fn snapshot(s: &Session, roots: &[NodeId]) -> Vec<String> {
+    let doc = s.doc().unwrap();
+    roots.iter().flat_map(|r| doc.subtree(*r)).map(|i| serde_json::to_string(doc.node(i).unwrap()).unwrap()).collect()
+}
+
+/// "Second" and a "Card" holding an instance of the Button ("Icon") and a "Dot" rectangle, with a
+/// boolean property bound to the Dot's visibility and an instance swap property on the Icon.
+fn adopt_build(s: &mut Session) {
+    let second = frame_main(s, "Second", 400);
+    let button = find(s, |n| n.name == "Button" && matches!(n.kind, NodeKind::Component { .. }));
+    let card = idv(&ex(s, "frame.create", json!({"x": 0, "y": 500, "width": 200, "height": 100, "name": "Card"})));
+    let icon = instance_of(s, button, Some(card), 510);
+    ex(s, "node.set", json!({"id": icon, "props": {"name": "Icon"}}));
+    let dot = idv(&ex(s, "shape.rectangle", json!({"x": 100, "y": 510, "width": 10, "height": 10, "parent": card, "props": {"name": "Dot"}})));
+    let card_main = idv(&ex(s, "component.create", json!({"ids": [card]})));
+    ex(s, "component.addProperty", json!({"id": card_main, "name": "showDot", "type": "boolean", "layer": dot}));
+    ex(s, "component.addProperty", json!({"id": card_main, "name": "icon", "type": "instanceSwap", "layer": icon, "preferred": [second]}));
+}
+
+/// The adopt scenario in a session: instances of Button, Card (overridden three ways) and Second.
+/// Returns them with the Card's main and the Second main.
+fn adopt_instances(s: &mut Session, button: NodeId) -> ([NodeId; 3], NodeId, NodeId) {
+    let card_main = find(s, |n| n.name == "Card" && matches!(n.kind, NodeKind::Component { .. }));
+    let second = find(s, |n| n.name == "Second" && matches!(n.kind, NodeKind::Component { .. }));
+    let top = instance_of(s, button, None, 700);
+    let card = instance_of(s, card_main, None, 800);
+    // A nested swap override: the Card's Icon shows Second.
+    let inner = s.doc().unwrap().node(card).unwrap().children[0];
+    ex(s, "instance.swap", json!({"ids": [inner], "component": second}));
+    // Property overrides: the bool hides the Dot, the instance swap property holds Second.
+    let props = |s: &Session, k: &str| match &s.doc().unwrap().node(card_main).unwrap().kind {
+        NodeKind::Component { props, .. } => props.iter().find(|(key, _)| key.starts_with(k)).map(|(key, _)| key.clone()).expect("a property"),
+        _ => panic!("not a component"),
+    };
+    let (flag, swap) = (props(s, "showDot"), props(s, "icon"));
+    ex(s, "instance.setProperties", json!({"ids": [card], "properties": {flag: false, swap: second.0}}));
+    let plain = instance_of(s, second, None, 900);
+    ([top, card, plain], card_main, second)
+}
+
+#[test]
+fn swap_local_adopts_matched_assets_in_place_and_touches_no_instance() {
+    let (_dir, mut s, lib, button) = local_library("adopt", adopt_build, |_| {});
+    let ([top, card, plain], card_main, second) = adopt_instances(&mut s, button);
+    let rect = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 10, "height": 10})));
+    ex(&mut s, "style.apply", json!({"ids": [rect], "style": "Brand"}));
+    let dot = idv(&ex(&mut s, "shape.rectangle", json!({"x": 50, "y": 300, "width": 10, "height": 10})));
+    ex(&mut s, "variable.bind", json!({"ids": [dot], "field": "fill", "variable": "accent"}));
+    let (style, var, coll) = {
+        let doc = s.doc().unwrap();
+        (
+            doc.node(rect).unwrap().styles.fill.clone().unwrap(),
+            doc.node(dot).unwrap().bound.values().next().cloned().unwrap(),
+            doc.variables
+                .collection_by_id(&doc.variables.get_by_id(doc.node(dot).unwrap().bound.values().next().unwrap()).unwrap().collection)
+                .unwrap()
+                .id
+                .clone(),
+        )
+    };
+    let before = s.doc().unwrap().libraries.clone();
+    let parent = s.doc().unwrap().node(button).unwrap().parent;
+    let nodes = s.doc().unwrap().node_count();
+    assert!(s.doc().unwrap().library_store().is_none());
+    let instances = [top, card, plain, rect, dot];
+    let snap = snapshot(&s, &instances);
+    let nested = snapshot(&s, &[card]);
+    assert!(nested.len() > 1, "the Card instance has layers of its own");
+
+    let rebuilt = crate::components::REBUILT.with(std::cell::Cell::get);
+    let r = ex(&mut s, "library.swapLocal", json!({"to": lib}));
+    assert_eq!(crate::components::REBUILT.with(std::cell::Cell::get), rebuilt, "moving the mains rebuilt no instance");
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["variables"].as_u64()), (Some(3), Some(1), Some(1)), "{r}");
+    assert_eq!((&r["unmatched"], &r["removed"]), (&json!([]), &json!([])), "{r}");
+    assert_eq!(snapshot(&s, &instances), snap, "no instance or linked layer was touched");
+    let doc = s.doc().unwrap();
+    for main in [button, card_main, second] {
+        assert!(doc.is_remote(main), "{main:?} moved into the store");
+        assert_eq!(library_of(doc, main), Some(lib.as_str()));
+        let rec = doc.libraries.components.iter().find(|c| c.key == main).expect("a record");
+        assert_eq!((rec.library.as_str(), rec.root), (lib.as_str(), main));
+        assert!(rec.ids.iter().all(|(a, b)| a == b) && rec.ids.len() == doc.subtree(main).len(), "identity ids over the whole subtree");
+    }
+    // Styles, variables and collections keep their plain local ids, now records of the library.
+    assert!(
+        is_remote_style(doc, &style)
+            && doc.libraries.style_import(&style).is_some_and(|i| (i.library.as_str(), i.key.as_str()) == (lib.as_str(), style.as_str()))
+    );
+    assert!(doc.libraries.variable_import(&var).is_some_and(|i| i.local == var && i.key == var && i.library == lib));
+    assert!(doc.libraries.collection_import(&coll).is_some_and(|i| i.local == coll && i.key == coll && i.library == lib));
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+
+    // One undo step restores the libraries and the main's place.
+    s.undo().unwrap();
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.libraries, before);
+    assert_eq!(doc.node(button).unwrap().parent, parent);
+    assert!(!doc.is_remote(button));
+    assert!(doc.library_store().is_none() && doc.node_count() == nodes, "the store the command made is gone");
+    assert_eq!(snapshot(&s, &instances), snap);
+}
+
+/// The library changes an adopted main and publishes: the module file sees the update and the
+/// instances (keeping their overrides) follow it.
+#[test]
+fn swap_local_adopted_assets_take_library_updates() {
+    let (_dir, mut s, mut l, lib, button) = local_library_open("adopt-update", adopt_build, |_| {});
+    let ([top, ..], ..) = adopt_instances(&mut s, button);
+    let label = s.doc().unwrap().node(top).unwrap().children[0];
+    ex(&mut s, "text.set", json!({"id": label, "characters": "Buy"}));
+    ex(&mut s, "library.swapLocal", json!({"to": lib}));
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0, "nothing is stale right after adopting");
+    let layers = s.doc().unwrap().subtree(top).len();
+
+    ex(&mut l, "shape.ellipse", json!({"x": 80, "y": 10, "width": 8, "height": 8, "parent": button, "props": {"name": "Dot"}}));
+    ex(&mut l, "library.publish", json!({}));
+    ex(&mut l, "file.save", json!({}));
+    let u = ex(&mut s, "library.updates", json!({}));
+    assert!(u["count"].as_u64().unwrap() >= 1 && u.to_string().contains("Button"), "{u}");
+    ex(&mut s, "library.acceptUpdates", json!({}));
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.subtree(top).len(), layers + 1, "the instance gained the new layer");
+    assert_eq!(doc.node(label).and_then(|n| n.kind.text()).map(|t| t.characters.clone()).as_deref(), Some("Buy"), "its override is kept");
+    assert!(doc.is_remote(button) && main_of(&s, top) == button);
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0);
+    assert!(s.doc().unwrap().validate().is_empty(), "{:?}", s.doc().unwrap().validate());
+}
+
+/// A matched main that links a local style the library has no match for stays local, with the
+/// reason; its instances are untouched.
+#[test]
+fn swap_local_keeps_a_main_that_uses_a_local_asset_local() {
+    let build = |s: &mut Session| {
+        let r = idv(&ex(s, "shape.rectangle", json!({"x": 0, "y": 600, "width": 10, "height": 10})));
+        ex(s, "node.set", json!({"id": r, "props": {"fill": "#123456"}}));
+        ex(s, "style.create", json!({"type": "paint", "name": "Mine", "from": r}));
+        let tinted = idv(&ex(s, "frame.create", json!({"x": 0, "y": 650, "width": 30, "height": 30, "name": "Tinted"})));
+        ex(s, "style.apply", json!({"ids": [tinted], "style": "Mine"}));
+        ex(s, "component.create", json!({"ids": [tinted]}));
+    };
+    // The library has no "Mine" style.
+    let trim = |l: &mut Session| {
+        ex(l, "style.delete", json!({"style": "Mine"}));
+    };
+    let (_dir, mut s, lib, button) = local_library("adopt-blocked", build, trim);
+    let tinted = find(&s, |n| n.name == "Tinted" && matches!(n.kind, NodeKind::Component { .. }));
+    let (ti, bi) = (instance_of(&mut s, tinted, None, 900), instance_of(&mut s, button, None, 1000));
+    let snap = snapshot(&s, &[ti, bi]);
+
+    let r = ex(&mut s, "library.swapLocal", json!({"to": lib}));
+    assert_eq!(r["components"].as_u64(), Some(1), "only the Button moved: {r}");
+    let unmatched: Vec<&str> = r["unmatched"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(unmatched.contains(&"component Tinted (uses local style Mine)"), "{r}");
+    assert!(unmatched.contains(&"style Mine"), "{r}");
+    let doc = s.doc().unwrap();
+    assert!(!doc.is_remote(tinted) && doc.is_remote(button));
+    assert_eq!(main_of(&s, ti), tinted);
+    assert_eq!(snapshot(&s, &[ti, bi]), snap);
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+}
+
+/// removeLocal only applies to match "name": adopting leaves nothing local to remove.
+#[test]
+fn swap_local_remove_local_removes_nothing_when_matching_by_id() {
+    let (_dir, mut s, lib, button) = local_library("adopt-remove", |_| {}, |_| {});
+    let inst = instance_of(&mut s, button, None, 200);
+    let r = ex(&mut s, "library.swapLocal", json!({"to": lib, "removeLocal": true}));
+    assert_eq!(r["removed"], json!([]), "{r}");
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["variables"].as_u64()), (Some(1), Some(1), Some(1)), "{r}");
+    let doc = s.doc().unwrap();
+    assert!(doc.contains(button) && doc.is_remote(button) && main_of(&s, inst) == button);
+    assert!(doc.styles.iter().any(|st| st.name == "Brand") && doc.variables.variables.iter().any(|v| v.name == "accent"));
+}
+
+/// A "Wired" main in both files; in the module file only, `wire` then makes an action out of
+/// something the library lacks, which the main gets as an interaction. Returns the result, the
+/// session and the main.
+fn adopt_wired(tag: &str, wire: impl FnOnce(&mut Session) -> figcraft_doc::proto::Action) -> (Value, Session, NodeId) {
+    let (_dir, mut s, lib, _button) = local_library(
+        tag,
+        |s| {
+            frame_main(s, "Wired", 400);
+        },
+        |_| {},
+    );
+    let wired = find(&s, |n| n.name == "Wired" && matches!(n.kind, NodeKind::Component { .. }));
+    let action = wire(&mut s);
+    let it = figcraft_doc::proto::Interaction {
+        trigger: Default::default(),
+        actions: vec![action],
+        transition: Default::default(),
+        duration_ms: 300,
+        easing: Default::default(),
+        delay_ms: 0,
+    };
+    s.doc_mut().unwrap().get_mut(wired).unwrap().interactions.push(it);
+    let r = ex(&mut s, "library.swapLocal", json!({"to": lib}));
+    (r, s, wired)
+}
+
+/// Import strips variable actions and actions leading outside the copy, so a main with one that
+/// names something local stays local: variables, variable modes and destinations.
+#[test]
+fn swap_local_keeps_a_main_with_an_interaction_on_local_assets_local() {
+    use figcraft_doc::proto::Action;
+    let local_var = |s: &mut Session| {
+        ex(s, "variable.createCollection", json!({"name": "Local", "modes": ["A", "B"]}));
+        ex(s, "variable.create", json!({"collection": "Local", "name": "flag", "type": "boolean", "value": true}));
+    };
+    let cases: [(&str, Box<dyn FnOnce(&mut Session) -> Action>, &str); 3] = [
+        (
+            "adopt-act-var",
+            Box::new(move |s| {
+                local_var(s);
+                let id = s.doc().unwrap().variables.variables.iter().find(|v| v.name == "flag").unwrap().id.clone();
+                Action::SetVariable { variable: id, value: json!(false), expr: None }
+            }),
+            "component Wired (uses local variable Local/flag)",
+        ),
+        (
+            "adopt-act-mode",
+            Box::new(move |s| {
+                local_var(s);
+                let c = s.doc().unwrap().variables.collections.iter().find(|c| c.name == "Local").unwrap().clone();
+                Action::SetVariableMode { collection: c.id, mode: c.modes[0].id.clone() }
+            }),
+            "component Wired (uses local collection Local)",
+        ),
+        (
+            "adopt-act-dest",
+            Box::new(|s| {
+                let f = idv(&ex(s, "frame.create", json!({"x": 0, "y": 900, "width": 50, "height": 50, "name": "Elsewhere"})));
+                Action::Navigate { dest: f, preserve_scroll: false }
+            }),
+            "component Wired (uses local frame Elsewhere in an interaction)",
+        ),
+    ];
+    for (tag, wire, reason) in cases {
+        let (r, s, wired) = adopt_wired(tag, wire);
+        let unmatched: Vec<&str> = r["unmatched"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(unmatched.contains(&reason), "{tag}: {r}");
+        assert_eq!(r["components"].as_u64(), Some(1), "{tag}: only the Button moved: {r}");
+        assert!(!s.doc().unwrap().is_remote(wired), "{tag}");
+    }
+}
+
+/// Ids are per-file counters: a library whose assets only share ids with the file's, not names,
+/// is not the file's origin, and nothing is adopted.
+#[test]
+fn swap_local_adopts_only_assets_of_the_same_name() {
+    let trim = |l: &mut Session| {
+        let button = find(l, |n| n.name == "Button" && matches!(n.kind, NodeKind::Component { .. }));
+        ex(l, "node.set", json!({"id": button, "props": {"name": "Other"}}));
+        ex(l, "style.update", json!({"style": "Brand", "name": "Other"}));
+        ex(l, "variable.update", json!({"variable": "accent", "name": "hue"}));
+        ex(l, "variable.renameCollection", json!({"collection": "Theme", "name": "Palette"}));
+    };
+    let (_dir, mut s, lib, button) = local_library("adopt-names", |_| {}, trim);
+    let before = s.doc().unwrap().libraries.clone();
+    let r = ex(&mut s, "library.swapLocal", json!({"to": lib}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["variables"].as_u64()), (Some(0), Some(0), Some(0)), "{r}");
+    let mut unmatched: Vec<String> = r["unmatched"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    unmatched.sort();
+    assert_eq!(unmatched, ["collection Theme", "component Button", "style Brand", "variable Theme/accent"], "{r}");
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.libraries, before);
+    assert!(!doc.is_remote(button) && doc.library_store().is_none());
+}
+
+/// An adopted asset that differs from the library's is recorded at version 0, so the library lists
+/// it as an update and accepting it brings the file's copy in line.
+#[test]
+fn swap_local_adopted_assets_that_differ_take_the_librarys_version() {
+    let (_dir, mut s, lib, button) = local_library("adopt-differ", |_| {}, |_| {});
+    // Used, so the update keeps it: a library copy nothing shows is pruned.
+    instance_of(&mut s, button, None, 300);
+    ex(&mut s, "node.set", json!({"id": button, "props": {"fill": "#ff0000"}}));
+    ex(&mut s, "style.update", json!({"style": "Brand", "value": "#ff0000"}));
+    ex(&mut s, "variable.set", json!({"variable": "accent", "mode": "Dark", "value": "#ff0000"}));
+    let fill = |s: &Session, id: NodeId| s.doc().unwrap().node(id).unwrap().fills[0].solid_color().unwrap().to_hex();
+    assert_eq!(fill(&s, button), "FF0000");
+
+    let r = ex(&mut s, "library.swapLocal", json!({"to": lib}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["variables"].as_u64()), (Some(1), Some(1), Some(1)), "{r}");
+    let libs = s.doc().unwrap().libraries.clone();
+    assert_eq!(libs.components.iter().map(|c| c.version).collect::<Vec<_>>(), [0]);
+    assert_eq!(libs.styles.iter().map(|c| c.version).collect::<Vec<_>>(), [0]);
+    assert_eq!(libs.variables.iter().map(|c| c.version).collect::<Vec<_>>(), [0]);
+    let u = ex(&mut s, "library.updates", json!({}));
+    assert!(u["count"].as_u64().unwrap() >= 3 && u.to_string().contains("Button"), "{u}");
+    ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(fill(&s, button), "FFFFFF", "the library's Button");
+    let doc = s.doc().unwrap();
+    assert!(matches!(&doc.style("S:1").unwrap().kind, StyleKind::Paint { paints } if paints[0].solid_color().unwrap().to_hex() == "0000FF"));
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0);
+    assert!(s.doc().unwrap().validate().is_empty(), "{:?}", s.doc().unwrap().validate());
+}
+
+/// Adopting only moves a main: its layers keep what they stored (a text's width layout wouldn't
+/// give) and no instance is rebuilt.
+#[test]
+fn swap_local_adopting_a_main_keeps_its_stored_layers() {
+    let (_dir, mut s, lib, button) = local_library("adopt-stored", |_| {}, |_| {});
+    let inst = instance_of(&mut s, button, None, 200);
+    let label = s.doc().unwrap().node(button).unwrap().children[0];
+    let doc = s.doc_mut().unwrap();
+    doc.get_mut(label).unwrap().width = 33.0;
+    // Stored as the file had it: nothing is pending to be laid out.
+    doc.take_dirty();
+    let copy = s.doc().unwrap().node(inst).unwrap().children[0];
+    let snap = snapshot(&s, &[inst, label]);
+    let rebuilt = crate::components::REBUILT.with(std::cell::Cell::get);
+    ex(&mut s, "library.swapLocal", json!({"to": lib}));
+    assert!(s.doc().unwrap().is_remote(button));
+    assert_eq!(s.doc().unwrap().node(label).unwrap().width, 33.0, "the main's stored width");
+    assert_eq!(crate::components::REBUILT.with(std::cell::Cell::get), rebuilt, "no instance rebuilt");
+    assert_eq!(snapshot(&s, &[inst, label]), snap);
+    assert_eq!(s.doc().unwrap().node(copy).map(|n| n.id), Some(copy));
+}
+
+/// What import copies along with a component (even an unpublished style, named with a leading
+/// `_`) is adopted along with it; an unpublished style nothing adopted uses stays local.
+#[test]
+fn swap_local_adopts_the_unpublished_assets_an_adopted_main_uses() {
+    let build = |s: &mut Session| {
+        for (name, y) in [("_Extra", 600), ("_Spare", 650)] {
+            let r = idv(&ex(s, "shape.rectangle", json!({"x": 0, "y": y, "width": 10, "height": 10})));
+            ex(s, "node.set", json!({"id": r, "props": {"fill": "#123456"}}));
+            ex(s, "style.create", json!({"type": "paint", "name": name, "from": r}));
+        }
+        let linked = idv(&ex(s, "frame.create", json!({"x": 0, "y": 700, "width": 30, "height": 30, "name": "Linked"})));
+        ex(s, "style.apply", json!({"ids": [linked], "style": "_Extra"}));
+        ex(s, "component.create", json!({"ids": [linked]}));
+    };
+    let (_dir, mut s, lib, _button) = local_library("adopt-unpublished", build, |_| {});
+    let linked = find(&s, |n| n.name == "Linked" && matches!(n.kind, NodeKind::Component { .. }));
+    let r = ex(&mut s, "library.swapLocal", json!({"to": lib}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64()), (Some(2), Some(2)), "{r}");
+    assert_eq!(r["unmatched"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>()), Some(vec!["style _Spare"]), "{r}");
+    let doc = s.doc().unwrap();
+    assert!(doc.is_remote(linked));
+    let by_name = |n: &str| doc.styles.iter().find(|st| st.name == n).map(|st| st.id.clone()).unwrap();
+    assert!(is_remote_style(doc, &by_name("_Extra")) && !is_remote_style(doc, &by_name("_Spare")));
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
 }

@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use figcraft_doc::proto::Action;
 use figcraft_doc::{
     Document, ImportedComponent, ImportedRecord, LibraryManifest, NodeId, NodeKind, PropDef, PublishedLibrary, Variable, VariableValue,
 };
@@ -20,7 +21,8 @@ use crate::cmd::component::{main_of, point_instance};
 use crate::cmd::variables::forget_variables;
 use crate::components::inside_instance;
 use crate::library::{
-    asset_root, import, import_styles, import_variables, is_remote_style, local_collections, local_components, local_styles, prune, style_links,
+    asset_root, closure, component_version, import, import_styles, import_variables, is_remote_collection, is_remote_style, is_remote_variable,
+    local_collections, local_components, local_styles, origin, prune, record_of, same_asset, set_component_record, set_record, style_links,
     swap_props,
 };
 use crate::params::id_of;
@@ -511,30 +513,21 @@ pub struct SwappedLocal {
     pub removed: Vec<String>,
 }
 
-/// Whether the library's `key` asset is the local `id`/`name` one: by id, or by name.
-fn is_counterpart(by_name: bool, id: &str, name: &str, key: &str, key_name: &str) -> bool {
-    if by_name {
-        name == key_name
-    } else {
-        id == key
-    }
-}
-
 /// The source of a local swap: every local component, style, variable and collection (not copies
-/// of a library) with a published counterpart in `to`, by id or by name.
-fn local_source(doc: &Document, to: &PublishedLibrary, by_name: bool) -> Source {
+/// of a library) with a published counterpart of the same name in `to`.
+fn local_source(doc: &Document, to: &PublishedLibrary) -> Source {
     let m = &to.manifest;
     let mut src = Source { local: true, ..Source::default() };
     for root in local_components(doc) {
         let name = doc.node(root).map(|n| n.name.clone()).unwrap_or_default();
-        match m.components.iter().find(|a| a.published && is_counterpart(by_name, &root.0.to_string(), &name, &a.id.0.to_string(), &a.name)) {
+        match m.components.iter().find(|a| a.published && a.name == name) {
             Some(a) => src.pairs.push((root, a.id)),
             None => src.unmatched[0].push(format!("component {name}")),
         }
     }
     for st in local_styles(doc) {
         let kind = st.kind.type_name();
-        match m.styles.iter().find(|x| x.published && x.kind == kind && is_counterpart(by_name, &st.id, &st.name, &x.id, &x.name)) {
+        match m.styles.iter().find(|x| x.published && x.kind == kind && x.name == st.name) {
             Some(x) => {
                 src.styles.insert(st.id.clone(), x.id.clone());
             }
@@ -543,23 +536,9 @@ fn local_source(doc: &Document, to: &PublishedLibrary, by_name: bool) -> Source 
     }
     let remote = remote_variables(doc);
     let var_ids: Vec<String> = doc.variables.variables.iter().filter(|v| !remote.contains(&v.id)).map(|v| v.id.clone()).collect();
-    src.vars = if by_name {
-        match_variables(doc, to, &var_ids, &mut src.unmatched[2])
-    } else {
-        for id in &var_ids {
-            let Some(v) = doc.variables.get_by_id(id) else { continue };
-            let found = to.doc.variables.get_by_id(id).filter(|x| x.kind == v.kind && m.variable(&x.id).is_some_and(|y| y.published));
-            match found {
-                Some(x) => {
-                    src.vars.insert(id.clone(), x.id.clone());
-                }
-                None => src.unmatched[2].push(format!("variable {}/{}", collection_name(doc, &v.collection), v.name)),
-            }
-        }
-        std::mem::take(&mut src.vars)
-    };
+    src.vars = match_variables(doc, to, &var_ids, &mut src.unmatched[2]);
     for c in local_collections(doc) {
-        let found = m.collections.iter().find(|x| x.published && is_counterpart(by_name, &c.id, &c.name, &x.id, &x.name));
+        let found = m.collections.iter().find(|x| x.published && x.name == c.name);
         match found {
             Some(x) => {
                 src.colls.insert(c.id.clone(), x.id.clone());
@@ -700,11 +679,374 @@ fn remove_moved(doc: &mut Document, moved: &Moved) -> Result<Vec<String>> {
     Ok(removed)
 }
 
-/// Re-point the file's own components, styles and variables to the copies of the same ids (or
-/// with `by_name`, names) in library `to`; with `remove_local`, remove the local ones nothing
-/// references afterwards (see the module docs).
+/// What an adoption takes: the local assets that are the library's own (same id, name and kind),
+/// narrowed down to those whose every reference is the library's already or adopted too.
+#[derive(Default)]
+struct Adoption {
+    comps: BTreeSet<NodeId>,
+    styles: BTreeSet<String>,
+    vars: BTreeSet<String>,
+    colls: BTreeSet<String>,
+    /// Candidates that stay local, by the name [`SwappedLocal::unmatched`] lists, with why.
+    blocked: BTreeMap<String, String>,
+}
+
+/// An asset an adoption may take, or something one needs.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Comp(NodeId),
+    Style(String),
+    Var(String),
+    Coll(String),
+}
+
+fn component_name(doc: &Document, id: NodeId) -> String {
+    doc.node(id).map(|n| n.name.clone()).unwrap_or_default()
+}
+
+fn variable_name(doc: &Document, id: &str) -> String {
+    doc.variables.get_by_id(id).map(|v| format!("{}/{}", collection_name(doc, &v.collection), v.name)).unwrap_or_default()
+}
+
+/// What one candidate needs, collected in one walk of it: `hard` is the first thing it uses that
+/// is local and can't be adopted, `edges` the candidates it uses (it goes with them).
+#[derive(Default)]
+struct Needs {
+    hard: Option<String>,
+    edges: Vec<(Key, String)>,
+}
+
+impl Needs {
+    /// `key` is used: fine when it is the library's already (or none of this file's), an edge
+    /// when a candidate, else `why` it can't be adopted.
+    fn want(&mut self, doc: &Document, cands: &BTreeSet<Key>, key: Key, why: impl FnOnce() -> String) {
+        let ours = match &key {
+            Key::Style(id) => doc.style(id).is_some() && !is_remote_style(doc, id),
+            Key::Var(id) => doc.variables.get_by_id(id).is_some() && !is_remote_variable(doc, id),
+            Key::Coll(id) => doc.variables.collection_by_id(id).is_some() && !is_remote_collection(doc, id),
+            Key::Comp(_) => true,
+        };
+        if !ours {
+            return;
+        }
+        if cands.contains(&key) {
+            self.edges.push((key, why()));
+        } else if self.hard.is_none() {
+            self.hard = Some(why());
+        }
+    }
+
+    /// Component `c` (a main) is used.
+    fn comp(&mut self, doc: &Document, cands: &BTreeSet<Key>, c: NodeId) {
+        if doc.node(c).is_none() || doc.is_remote(c) {
+            return;
+        }
+        let why = || format!("uses local component {}", component_name(doc, c));
+        match asset_root(doc, c) {
+            Some(r) => self.want(doc, cands, Key::Comp(r), why),
+            None => self.hard = self.hard.take().or_else(|| Some(why())),
+        }
+    }
+
+    /// An interaction's destination layer is used: it has to be in an asset the library has.
+    fn dest(&mut self, doc: &Document, cands: &BTreeSet<Key>, d: NodeId) {
+        if doc.node(d).is_none() || doc.is_remote(d) {
+            return;
+        }
+        match asset_root(doc, d) {
+            Some(r) => self.want(doc, cands, Key::Comp(r), || format!("uses local component {} in an interaction", component_name(doc, r))),
+            None => self.hard = self.hard.take().or_else(|| Some(format!("uses local frame {} in an interaction", component_name(doc, d)))),
+        }
+    }
+
+    fn style(&mut self, doc: &Document, cands: &BTreeSet<Key>, id: &str) {
+        let name = || format!("uses local style {}", doc.style(id).map(|st| st.name.as_str()).unwrap_or_default());
+        self.want(doc, cands, Key::Style(id.to_string()), name);
+    }
+
+    fn var(&mut self, doc: &Document, cands: &BTreeSet<Key>, id: &str) {
+        self.want(doc, cands, Key::Var(id.to_string()), || format!("uses local variable {}", variable_name(doc, id)));
+    }
+
+    fn coll(&mut self, doc: &Document, cands: &BTreeSet<Key>, id: &str) {
+        self.want(doc, cands, Key::Coll(id.to_string()), || format!("uses local collection {}", collection_name(doc, id)));
+    }
+}
+
+/// What the layers of component `root` use: instance mains and swap values, swap definitions,
+/// style links, bindings, explicit modes, and what their interactions set, read or lead to.
+fn component_needs(doc: &Document, cands: &BTreeSet<Key>, root: NodeId) -> Needs {
+    let mut out = Needs::default();
+    for n in doc.subtree(root).into_iter().filter_map(|i| doc.node(i)) {
+        match &n.kind {
+            NodeKind::Instance { component, props } => {
+                out.comp(doc, cands, *component);
+                for c in swap_props(doc, *component).iter().filter_map(|k| props.get(k).and_then(id_of)) {
+                    out.comp(doc, cands, c);
+                }
+            }
+            NodeKind::Component { props, .. } => {
+                for d in props.values() {
+                    match d {
+                        PropDef::InstanceSwap { default, preferred } => {
+                            std::iter::once(*default).chain(preferred.iter().copied()).for_each(|c| out.comp(doc, cands, c))
+                        }
+                        PropDef::Slot { preferred } => preferred.iter().for_each(|c| out.comp(doc, cands, *c)),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        style_links(n).for_each(|s| out.style(doc, cands, s));
+        n.bound.values().for_each(|v| out.var(doc, cands, v));
+        n.var_modes.keys().for_each(|c| out.coll(doc, cands, c));
+        for a in n.interactions.iter().flat_map(|it| figcraft_doc::proto::walk(&it.actions)) {
+            a.variables().into_iter().for_each(|v| out.var(doc, cands, v));
+            if let Action::SetVariableMode { collection, .. } = a {
+                out.coll(doc, cands, collection);
+            }
+            if let Some(d) = a.dest() {
+                out.dest(doc, cands, d);
+            }
+        }
+    }
+    out
+}
+
+/// What candidate `key` needs.
+fn needs_of(doc: &Document, cands: &BTreeSet<Key>, key: &Key) -> Needs {
+    let mut out = Needs::default();
+    match key {
+        Key::Comp(root) => return component_needs(doc, cands, *root),
+        Key::Style(id) => {
+            for v in doc.style(id).into_iter().flat_map(|st| st.bound.values()) {
+                out.var(doc, cands, v);
+            }
+        }
+        Key::Var(id) => {
+            if let Some(v) = doc.variables.get_by_id(id) {
+                let why = || format!("in local collection {}", collection_name(doc, &v.collection));
+                out.want(doc, cands, Key::Coll(v.collection.clone()), why);
+                v.values.values().flat_map(|x| x.references()).for_each(|r| out.var(doc, cands, r));
+            }
+        }
+        Key::Coll(id) => {
+            let why = || format!("extended collection {}", collection_name(doc, id));
+            if let Some(e) = doc.variables.collection_by_id(id).and_then(|c| c.extends.as_deref()) {
+                out.want(doc, cands, Key::Coll(e.to_string()), why);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a record already links another local copy as the library's asset `id` would be
+/// recorded (by `origin`'s library and key): adopting a second one would replace it.
+fn copied_already(doc: &Document, to: &PublishedLibrary, records: &[ImportedRecord], theirs: &[ImportedRecord], id: &str) -> bool {
+    let (from, key, _) = origin(doc, to, theirs, id, 0);
+    record_of(records, from, key, |l| l != id).is_some()
+}
+
+/// What `doc` can adopt from `to` (see [`Adoption`]): the candidates, then those left once what
+/// needs a local asset that stays goes too (a worklist over who needs what); the rest are listed
+/// in [`Adoption::blocked`] with their reason.
+fn adoption(doc: &Document, to: &PublishedLibrary) -> Adoption {
+    let (m, lid, libs) = (&to.manifest, to.manifest.id.as_str(), &doc.libraries);
+    let src = to.doc.as_ref();
+    let mut cands: BTreeSet<Key> = BTreeSet::new();
+    // Ids are per-file counters, so a candidate also has the library's name (and kind): the same
+    // id alone may be an unrelated asset.
+    // Components: asset roots of the published snapshot, which includes what published ones use.
+    let published: Vec<NodeId> = m.components.iter().filter(|c| c.published).map(|c| c.id).collect();
+    let roots: BTreeSet<NodeId> = closure(src, &published).into_iter().collect();
+    for r in local_components(doc).into_iter().filter(|r| roots.contains(r)) {
+        let same = |k: &NodeKind, l: &NodeKind| {
+            matches!(
+                (k, l),
+                (NodeKind::Component { .. }, NodeKind::Component { .. }) | (NodeKind::ComponentSet { .. }, NodeKind::ComponentSet { .. })
+            )
+        };
+        let (Some(n), Some(l)) = (doc.node(r), src.node(r)) else { continue };
+        if n.name == l.name && same(&n.kind, &l.kind) && !libs.components.iter().any(|c| c.library == lid && c.key == r && doc.contains(c.root)) {
+            cands.insert(Key::Comp(r));
+        }
+    }
+    // Styles, variables and collections the snapshot has by id and name are candidates published
+    // or not: import copies the unpublished ones a component uses along with it, so one is
+    // adopted when an adopted asset uses it, and stays local otherwise.
+    let mut primary: BTreeSet<Key> = cands.clone();
+    for st in local_styles(doc) {
+        let found = src.style(&st.id).is_some_and(|x| x.name == st.name && x.kind.type_name() == st.kind.type_name());
+        if found && !copied_already(doc, to, &libs.styles, &src.libraries.styles, &st.id) {
+            cands.insert(Key::Style(st.id.clone()));
+            if m.style(&st.id).is_some_and(|x| x.published) {
+                primary.insert(Key::Style(st.id.clone()));
+            }
+        }
+    }
+    for v in doc.variables.variables.iter().filter(|v| !is_remote_variable(doc, &v.id)) {
+        let named = src.variables.get_by_id(&v.id).filter(|x| x.kind == v.kind && x.name == v.name).is_some_and(|x| {
+            src.variables.collection_by_id(&x.collection).map(|c| &c.name) == doc.variables.collection_by_id(&v.collection).map(|c| &c.name)
+        });
+        if named && !copied_already(doc, to, &libs.variables, &src.libraries.variables, &v.id) {
+            cands.insert(Key::Var(v.id.clone()));
+            if m.variable(&v.id).is_some_and(|x| x.published) {
+                primary.insert(Key::Var(v.id.clone()));
+            }
+        }
+    }
+    for c in local_collections(doc) {
+        let found = src.variables.collection_by_id(&c.id).is_some_and(|x| x.name == c.name);
+        if found && !copied_already(doc, to, &libs.collections, &src.libraries.collections, &c.id) {
+            cands.insert(Key::Coll(c.id.clone()));
+            if m.collection(&c.id).is_some_and(|x| x.published) {
+                primary.insert(Key::Coll(c.id.clone()));
+            }
+        }
+    }
+    // Each candidate is walked once; those with a hard blocker start the worklist, and whoever
+    // needs a blocked candidate is blocked in turn.
+    let mut blocked: BTreeMap<Key, String> = BTreeMap::new();
+    let mut needed_by: BTreeMap<Key, Vec<(Key, String)>> = BTreeMap::new();
+    let mut uses: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+    let mut work = Vec::new();
+    for k in &cands {
+        let needs = needs_of(doc, &cands, k);
+        if let Some(why) = needs.hard {
+            blocked.insert(k.clone(), why);
+            work.push(k.clone());
+        }
+        for (target, why) in needs.edges {
+            uses.entry(k.clone()).or_default().push(target.clone());
+            needed_by.entry(target).or_default().push((k.clone(), why));
+        }
+    }
+    while let Some(k) = work.pop() {
+        for (user, why) in needed_by.remove(&k).unwrap_or_default() {
+            if !blocked.contains_key(&user) {
+                blocked.insert(user.clone(), why);
+                work.push(user);
+            }
+        }
+    }
+    // What is adopted: the published candidates left, and whatever they use.
+    let mut taken: BTreeSet<Key> = BTreeSet::new();
+    let mut walk: Vec<Key> = primary.iter().filter(|k| !blocked.contains_key(*k)).cloned().collect();
+    while let Some(k) = walk.pop() {
+        if taken.insert(k.clone()) {
+            walk.extend(uses.get(&k).into_iter().flatten().cloned());
+        }
+    }
+    let mut a = Adoption::default();
+    for k in cands {
+        let why = blocked.get(&k);
+        if why.is_none() && !taken.contains(&k) {
+            continue;
+        }
+        // An unpublished candidate that stays is listed as any local asset, without a reason.
+        let why = why.filter(|_| primary.contains(&k));
+        match k {
+            Key::Comp(id) => match why {
+                Some(w) => drop(a.blocked.insert(format!("component {}", id.0), format!("component {} ({w})", component_name(doc, id)))),
+                None => drop(a.comps.insert(id)),
+            },
+            Key::Style(id) => match why {
+                Some(w) => {
+                    let name = doc.style(&id).map(|s| s.name.as_str()).unwrap_or_default();
+                    a.blocked.insert(format!("style {id}"), format!("style {name} ({w})"));
+                }
+                None if blocked.contains_key(&Key::Style(id.clone())) => {}
+                None => drop(a.styles.insert(id)),
+            },
+            Key::Var(id) => match why {
+                Some(w) => drop(a.blocked.insert(format!("variable {id}"), format!("variable {} ({w})", variable_name(doc, &id)))),
+                None if blocked.contains_key(&Key::Var(id.clone())) => {}
+                None => drop(a.vars.insert(id)),
+            },
+            Key::Coll(id) => match why {
+                Some(w) => drop(a.blocked.insert(format!("collection {id}"), w.clone())),
+                None if blocked.contains_key(&Key::Coll(id.clone())) => {}
+                None => drop(a.colls.insert(id)),
+            },
+        }
+    }
+    a
+}
+
+/// Adopt the file's own components, styles, variables and collections `to` has under the same ids
+/// (see [`Adoption`]): each adopted component moves, keeping its ids, into the library store, and
+/// each asset gets the record of a copy of `to`'s, so what uses them is untouched and later
+/// updates of the library reach them. Nothing is left local to remove, so nothing is removed.
+fn adopt_local(doc: &mut Document, to: &PublishedLibrary) -> Result<SwappedLocal> {
+    let a = adoption(doc, to);
+    let (m, lid) = (&to.manifest, to.manifest.id.clone());
+    // What no counterpart (or a blocked one) leaves local, in the order the other swaps list it.
+    let mut unmatched = Vec::new();
+    let by = |key: String, plain: String| a.blocked.get(&key).cloned().unwrap_or(plain);
+    unmatched.extend(
+        local_components(doc)
+            .into_iter()
+            .filter(|r| !a.comps.contains(r))
+            .map(|r| by(format!("component {}", r.0), format!("component {}", component_name(doc, r)))),
+    );
+    unmatched.extend(local_styles(doc).filter(|s| !a.styles.contains(&s.id)).map(|s| by(format!("style {}", s.id), format!("style {}", s.name))));
+    let vars = doc.variables.variables.iter().filter(|v| !is_remote_variable(doc, &v.id) && !a.vars.contains(&v.id));
+    unmatched.extend(vars.map(|v| by(format!("variable {}", v.id), format!("variable {}", variable_name(doc, &v.id)))));
+    unmatched.extend(
+        local_collections(doc).filter(|c| !a.colls.contains(&c.id)).map(|c| by(format!("collection {}", c.id), format!("collection {}", c.name))),
+    );
+    if !a.comps.is_empty() {
+        let store = doc.ensure_library_store();
+        for root in &a.comps {
+            let ids: BTreeMap<NodeId, NodeId> = doc.subtree(*root).into_iter().map(|i| (i, i)).collect();
+            // A copy that differs from the library's is recorded as version 0: an update.
+            let version = if same_asset(doc, &to.doc, *root) { component_version(to, *root) } else { 0 };
+            // Keeping the world position is the way a layer moves between pages; `place` stands in
+            // when that refuses.
+            if doc.reparent(*root, store, None).is_err() {
+                let end = doc.node(store).map_or(0, |n| n.children.len());
+                doc.place(*root, store, end)?;
+            }
+            // Only the root is touched (by the move): touching its layers would have the next pass
+            // lay them out again and change what they stored.
+            set_component_record(doc, ImportedComponent { library: lid.clone(), key: *root, root: *root, version, ids });
+        }
+    }
+    // Each style, variable and collection is the copy of the library's with its own id; `origin`
+    // names the library that owns it when `to` has it from another this file links. One that
+    // differs from the library's is recorded as version 0, an update.
+    let copy = |doc: &Document, theirs: &[ImportedRecord], id: &str, version: u64, same: bool| {
+        let (from, key, version) = origin(doc, to, theirs, id, version);
+        ImportedRecord { library: from.to_string(), key: key.to_string(), local: id.to_string(), version: if same { version } else { 0 } }
+    };
+    let src = to.doc.as_ref();
+    for id in &a.styles {
+        let rec = copy(doc, &src.libraries.styles, id, m.style(id).map_or(m.version, |x| x.version), doc.style(id) == src.style(id));
+        set_record(&mut doc.libraries_mut().styles, rec);
+    }
+    for id in &a.colls {
+        let same = doc.variables.collection_by_id(id) == src.variables.collection_by_id(id);
+        let rec = copy(doc, &src.libraries.collections, id, m.collection(id).map_or(m.version, |x| x.version), same);
+        set_record(&mut doc.libraries_mut().collections, rec);
+    }
+    for id in &a.vars {
+        let same = doc.variables.get_by_id(id) == src.variables.get_by_id(id);
+        let rec = copy(doc, &src.libraries.variables, id, m.variable(id).map_or(m.version, |x| x.version), same);
+        set_record(&mut doc.libraries_mut().variables, rec);
+    }
+    Ok(SwappedLocal { components: a.comps.len(), styles: a.styles.len(), variables: a.vars.len(), unmatched, removed: Vec::new() })
+}
+
+/// Move the file's own components, styles and variables to library `to`'s: by id (the default)
+/// they are adopted in place; with `by_name` they are re-pointed to the copies of the same names,
+/// and with `remove_local` the local ones nothing references afterwards are removed (see the
+/// module docs).
 pub fn swap_local(doc: &mut Document, to: &PublishedLibrary, by_name: bool, remove_local: bool) -> Result<SwappedLocal> {
-    let (out, moved) = repoint(doc, to, local_source(doc, to, by_name))?;
+    if !by_name {
+        return adopt_local(doc, to);
+    }
+    let (out, moved) = repoint(doc, to, local_source(doc, to))?;
     let removed = if remove_local { remove_moved(doc, &moved)? } else { Vec::new() };
     Ok(SwappedLocal { components: out.components, styles: out.styles, variables: out.variables, unmatched: out.unmatched, removed })
 }
