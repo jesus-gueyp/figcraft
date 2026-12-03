@@ -16,7 +16,7 @@ use figcraft_doc::{
 };
 use serde_json::Value;
 
-use crate::cmd::component::{main_of, swap_instance};
+use crate::cmd::component::{main_of, point_instance};
 use crate::cmd::variables::forget_variables;
 use crate::components::inside_instance;
 use crate::library::{
@@ -329,7 +329,8 @@ fn repoint_instances(doc: &mut Document, src: &Source, moved: &Moved) -> Result<
         .collect();
     for (inst, b) in instances {
         if let Some(b) = b {
-            swap_instance(doc, inst, b).map_err(EngineError::Other)?;
+            // `b` is a library copy in the store, which holds no layer outside it: no cycle to check.
+            point_instance(doc, inst, b).map_err(EngineError::Other)?;
         }
         remap_swap_values(doc, inst, moved);
     }

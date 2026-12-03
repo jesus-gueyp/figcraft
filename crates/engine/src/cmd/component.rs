@@ -21,7 +21,7 @@ mod props;
 mod variants;
 
 use instance::{detach, make_slot, push_changes, remove_slot, reset_instance, reset_override, reset_slot, restore_main, slot_insert, swap};
-pub(crate) use instance::{swap_at, swap_instance};
+pub(crate) use instance::{point_instance, swap_at, swap_instance};
 use props::{add_prop, bind_prop, delete_prop, edit_prop, set_props};
 pub(crate) use props::{apply_prop_bindings, check_prop_binding, describe_props};
 pub(crate) use variants::fit_set;

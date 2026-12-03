@@ -391,6 +391,13 @@ pub(crate) fn swap_instance(doc: &mut Document, i: NodeId, c: NodeId) -> std::re
     if crate::components::would_contain_itself(doc, c, i) {
         return Err(crate::components::contains_itself_error(doc, c));
     }
+    point_instance(doc, i, c)
+}
+
+/// [`swap_instance`] without the check that `c` doesn't end up containing `i`, which walks the
+/// whole document: for callers that know it can't (a library copy in the store contains no layer
+/// outside it).
+pub(crate) fn point_instance(doc: &mut Document, i: NodeId, c: NodeId) -> std::result::Result<(), String> {
     let defaults = doc.node(c).map(default_props).unwrap_or_default();
     match doc.get_mut(i).map(|n| &mut n.kind) {
         Ok(NodeKind::Instance { component, props }) => {
