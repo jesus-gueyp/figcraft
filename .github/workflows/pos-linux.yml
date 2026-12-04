@@ -1,0 +1,40 @@
+# Linux packages (AppImage + tar.gz, x86_64) of the pos-parity fork, built with the craft-libs fork beside it.
+name: pos-linux
+on:
+  workflow_dispatch:
+  push:
+    branches: [pos-parity]
+    paths: [.github/workflows/pos-linux.yml]
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: figcraft
+      - uses: actions/checkout@v4
+        with:
+          repository: jesus-gueyp/craft-libs
+          ref: pos-parity
+          path: craft-libs
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev \
+            libgl1-mesa-dev libgtk-3-dev libfuse2 desktop-file-utils zsync
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: figcraft
+      - name: Package
+        working-directory: figcraft
+        run: bash packaging/linux/package.sh --formats "appimage tar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: figcraft-linux-x86_64
+          path: |
+            figcraft/dist/release/*.AppImage
+            figcraft/dist/release/*.tar.gz
+          retention-days: 14
