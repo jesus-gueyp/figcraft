@@ -1,4 +1,4 @@
-# Linux packages (AppImage + tar.gz, x86_64) of the pos-parity fork, built with the craft-libs fork beside it.
+# Linux packages (AppImage + tar.gz, x86_64 and aarch64) of the pos-parity fork, built with the craft-libs fork beside it.
 name: pos-linux
 on:
   workflow_dispatch:
@@ -6,8 +6,16 @@ on:
     branches: [pos-parity]
     paths: [.github/workflows/pos-linux.yml]
 jobs:
-  linux-x86_64:
-    runs-on: ubuntu-22.04
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +44,7 @@ jobs:
           bash packaging/linux/package.sh --formats "appimage tar"
       - uses: actions/upload-artifact@v4
         with:
-          name: figcraft-linux-x86_64
+          name: figcraft-linux-${{ matrix.arch }}
           path: |
             figcraft/dist/release/*.AppImage
             figcraft/dist/release/*.tar.gz
