@@ -30,7 +30,10 @@ jobs:
           workspaces: figcraft
       - name: Package
         working-directory: figcraft
-        run: bash packaging/linux/package.sh --formats "appimage tar"
+        # The craft-libs path patch reorders Cargo.lock entries; settle it before the --locked build.
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          bash packaging/linux/package.sh --formats "appimage tar"
       - uses: actions/upload-artifact@v4
         with:
           name: figcraft-linux-x86_64
