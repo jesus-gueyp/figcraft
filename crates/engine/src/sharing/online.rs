@@ -341,6 +341,22 @@ impl Session {
     }
 
     /// Ask every server once what became of the files recorded on it.
+    /// Under automation roots: each server with recorded files is listed as offline (the network is
+    /// refused), its files staying as they were.
+    fn online_refused(&mut self) {
+        let why = crate::file_access::NETWORK_REFUSED;
+        let mut servers: Vec<String> = Vec::new();
+        for f in &self.prefs.online_files {
+            if !servers.iter().any(|s| same_server(s, &f.server)) {
+                servers.push(f.server.clone());
+            }
+        }
+        for server in servers {
+            self.live.servers.retain(|s, _| !same_server(s, &server));
+            self.live.servers.insert(server, ServerProblem::Offline(why.to_string()));
+        }
+    }
+
     fn online_refresh(&mut self) -> Result<()> {
         let mut servers: Vec<String> = Vec::new();
         for f in &self.prefs.online_files {
@@ -413,7 +429,7 @@ impl Session {
     }
 
     /// The list as `collab.files` gives it: no token, no link of yours.
-    fn online_json(&self) -> Value {
+    fn online_json(&self, server: Option<&str>) -> Value {
         let files: Vec<Value> = self
             .prefs
             .online_files
@@ -449,21 +465,37 @@ impl Session {
                 ServerProblem::Unsupported => json!({"server": server, "host": server_host(server), "state": "unsupported", "reason": Value::Null}),
             })
             .collect();
-        json!({"files": files, "problems": servers, "max": MAX_ONLINE_FILES, "team": self.team_json()})
+        json!({"files": files, "problems": servers, "max": MAX_ONLINE_FILES, "team": self.team_json(server)})
     }
 }
 
 fn files(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "collab.files";
+    // The server whose team list this is about: a plain ws(s) address, else Preferences' server.
+    let server = string(p, "server").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if let Some(v) = &server {
+        let lower = v.to_ascii_lowercase();
+        if v.contains('?') || !(lower.starts_with("wss://") || lower.starts_with("ws://")) {
+            return Err(bad(CMD, "`server` must be a ws:// or wss:// address without a query"));
+        }
+    }
     match p.get("refresh") {
         None => {}
         Some(v) if v.as_bool() == Some(false) => {}
         Some(v) if v.as_bool() == Some(true) => {
-            s.online_refresh()?;
-            s.team_refresh()?;
+            // Under automation roots, when the team list may be asked the owned-files check stays
+            // off the network and says so per server; otherwise it fails as it always did.
+            let effective = plain_server(server.as_deref().unwrap_or(&s.prefs.publish_server));
+            if crate::file_access::network_refused().is_some() && s.net_allowed_for_team(&effective) {
+                s.online_refused();
+            } else {
+                s.online_refresh()?;
+            }
+            s.team_refresh(server.as_deref())?;
         }
-        Some(_) => return Err(bad("collab.files", "`refresh` must be true or false")),
+        Some(_) => return Err(bad(CMD, "`refresh` must be true or false")),
     }
-    Ok(s.online_json())
+    Ok(s.online_json(server.as_deref()))
 }
 
 /// The recorded file `cmd`'s `file` (and `server`) name.
@@ -630,7 +662,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.files",
             "Your online files",
-            "{refresh? (true: ask each server once what became of its files, and the server in Preferences for its team list; default false: no network)} → {files: [{server, host, file (its id), name, created, opened (seconds since 1970), shared (others get in with a code now), code, viewCode, commentCode (the join codes, while shared; commentCode null from a server older than comment links), state: unknown | online | gone (the server no longer has it: removed or expired), expires, session, document (the session and open document it is in now, or null), hasOwnerToken: true}], problems: [{server, host, state: offline | unsupported (a server older than this request), reason}], max, team: {server, host, state: listed | none (the server keeps no team list) | offline, reason, web (where its browser build is, or null), files: [{file, name, updated, people, access, link (figcraft://join?server=…&file=…&team=1: joins it, no secret in it), webLink (the same in the browser build, or null)}]} or null (not asked yet)}: the files you published or shared without a server key, most recently opened first, as recorded on this computer with the preferences, and the files shared now on the server in Preferences when its operator keeps a team list (everyone who reaches it may open them; `collab.join {link}` does). Owner tokens and your own links are never in the result",
+            "{refresh? (true: ask each server once what became of its files, and `server` (default: the one in Preferences) for its team list; default false: no network), server? (a ws:// or wss:// address without a query: whose team list to ask and show; without refresh it only picks which list asked before is shown)} → {files: [{server, host, file (its id), name, created, opened (seconds since 1970), shared (others get in with a code now), code, viewCode, commentCode (the join codes, while shared; commentCode null from a server older than comment links), state: unknown | online | gone (the server no longer has it: removed or expired), expires, session, document (the session and open document it is in now, or null), hasOwnerToken: true}], problems: [{server, host, state: offline | unsupported (a server older than this request), reason}], max, team: {server, host, state: listed | none (the server keeps no team list) | offline, reason, web (where its browser build is, or null), files: [{file, name, updated, people, access, link (figcraft://join?server=…&file=…&team=1: joins it, no secret in it), webLink (the same in the browser build, or null)}]} or null (not asked yet, or not allowed: with automation roots only a server `--automation-allow-server` names is asked)}: the files you published or shared without a server key, most recently opened first, as recorded on this computer with the preferences, and the files shared now on `server` (default: the one in Preferences) when its operator keeps a team list (everyone who reaches it may open them; `collab.join {link}` does). Owner tokens and your own links are never in the result",
             false,
             files
         ),

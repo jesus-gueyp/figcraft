@@ -82,6 +82,26 @@ fn an_automation_server_allowlist_matches_the_parsed_origin_and_path_prefix() {
     assert!(!net.automation_join_allowed(&invite("wss://figcraft.example.com/team/"), &["wss://figcraft.example.com/team/?key=secret".to_string()]));
 }
 
+/// A listed team file's secretless link (`team=1`) joins under the roots exactly when its server is
+/// allowed, and a team list request to a server follows the same comparison.
+#[test]
+fn a_team_link_passes_the_automation_check_for_an_allowed_server_only() {
+    let net = crate::NetLink::new(std::sync::Arc::new(|| {}));
+    let allowed = vec!["wss://team.example.com/".to_string()];
+    let link = |server: &str| format!("figcraft://join?server={server}&file=0123456789abcdef&team=1");
+    assert!(net.automation_join_allowed(&link("wss://team.example.com/"), &allowed));
+    assert!(!net.automation_join_allowed(&link("wss://other.example.com/"), &allowed));
+    assert!(!net.automation_join_allowed(&link("wss://team.example.com/"), &[]));
+
+    assert!(net.automation_server_allowed("wss://TEAM.example.com", &allowed));
+    assert!(net.automation_server_allowed("wss://team.example.com/sub/", &allowed));
+    assert!(!net.automation_server_allowed("wss://other.example.com/", &allowed));
+    assert!(!net.automation_server_allowed("ws://team.example.com/", &allowed));
+    assert!(!net.automation_server_allowed("wss://team.example.com/?key=KeyKeyKeyKeyKeyKeyKey0", &allowed));
+    assert!(!net.automation_server_allowed("not a server", &allowed));
+    assert!(!net.automation_server_allowed("wss://team.example.com/", &[]));
+}
+
 #[test]
 fn server_addresses_with_a_key() {
     let (e, q) = Endpoint::parse("ws://127.0.0.1:47900/?key=KeyKeyKeyKeyKeyKeyKey0").unwrap();

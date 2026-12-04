@@ -14,9 +14,10 @@
 //! before, waiting for each answer; so does a link that can't send in the background. Nothing here
 //! starts a request: only a command does, when something asks for it.
 
+use figcraft_collab::message::Admin;
 use serde_json::Value;
 
-use crate::live::{NetReply, NetRequest};
+use crate::live::{LiveLink, NetReply, NetRequest};
 use crate::{EngineError, Result, Session};
 
 /// A command waiting for a server.
@@ -129,7 +130,11 @@ impl Session {
     pub(crate) fn net(&mut self, req: NetRequest) -> Result<(NetReply, Option<NetRequest>)> {
         let Some(link) = self.live.link() else { return Err(EngineError::Other(req.unavailable().into())) };
         if let Some(why) = crate::file_access::network_refused() {
-            return Err(EngineError::Other(why));
+            // The automation roots leave one request open: the team list of an allowed server.
+            let team = matches!(&req, NetRequest::Hosting { server, req: Some(Admin::Team), .. } if team_allowed(link, server));
+            if !team {
+                return Err(EngineError::Other(why));
+            }
         }
         if let Some(run) = self.background.run.as_mut() {
             let earlier = run.answers.iter().zip(run.used.iter_mut()).find(|((sent, _), used)| !**used && sent.stands_for(&req));
@@ -148,6 +153,12 @@ impl Session {
         }
         Ok((link.request(req), None))
     }
+}
+
+/// Whether the automation roots in force allow asking `server` for its team list (they allow none
+/// when there are none: the caller has already seen that nothing is refused).
+fn team_allowed(link: &mut dyn LiveLink, server: &str) -> bool {
+    crate::file_access::current().is_some_and(|roots| link.automation_server_allowed(server, roots.allowed_servers()))
 }
 
 #[cfg(test)]

@@ -136,6 +136,16 @@ pub struct StoreConfig {
     pub min_free_bytes: u64,
 }
 
+/// Which files the team list has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TeamScope {
+    /// The files shared from the app (a link of theirs has a join code).
+    #[default]
+    Shared,
+    /// Every hosted file, those published with the key too.
+    All,
+}
+
 /// Hosting for the public (see the server's settings).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostingConfig {
@@ -154,6 +164,8 @@ pub struct HostingConfig {
     pub abuse: AbuseConfig,
     /// The team list (`team_files`): what its links let people do; `None`: no team list.
     pub team: Option<Access>,
+    /// Which files the team list has (`team_scope`).
+    pub team_scope: TeamScope,
     /// Where the browser build is served (`web_url`; empty: not said).
     pub web: String,
 }
@@ -171,6 +183,7 @@ impl Default for HostingConfig {
             max_bytes_per_ip: u64::MAX,
             abuse: AbuseConfig { open: false, connects_per_minute: 30, publishes_per_hour: 10, messages_per_second: 200 },
             team: None,
+            team_scope: TeamScope::Shared,
             web: String::new(),
         }
     }

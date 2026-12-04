@@ -94,12 +94,13 @@ fn listed(web: String, files: Vec<figcraft_collab::message::TeamFile>) -> TeamLi
 }
 
 impl Session {
-    /// Ask the server in Preferences for its team list (none asked when online sharing is off,
-    /// without the network, or of the public server FigCraft ships with: it keeps none).
-    pub(crate) fn team_refresh(&mut self) -> Result<()> {
-        let server = plain_server(&self.prefs.publish_server);
+    /// Ask `server` (the one in Preferences when none is given) for its team list (none asked when
+    /// online sharing is off, without the network, or of the public server FigCraft ships with: it
+    /// keeps none). Under automation roots only a server they allow is asked.
+    pub(crate) fn team_refresh(&mut self, server: Option<&str>) -> Result<()> {
+        let server = plain_server(server.unwrap_or(&self.prefs.publish_server));
         let public = option_env!("FIGCRAFT_DEFAULT_SERVER").is_none() && same_server(&server, DEFAULT_SERVER);
-        if server.is_empty() || public || self.live.link().is_none() || crate::file_access::network_refused().is_some() {
+        if server.is_empty() || public || self.live.link().is_none() || !self.net_allowed_for_team(&server) {
             self.live.team = None;
             return Ok(());
         }
@@ -116,15 +117,29 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the team list of `server` may be asked now: always, but under automation roots
+    /// only of a server they allow (the one comparison joins make, [`LiveLink::automation_server_allowed`]).
+    pub(crate) fn net_allowed_for_team(&mut self, server: &str) -> bool {
+        match crate::file_access::current() {
+            None => true,
+            Some(roots) => self.live.link().is_some_and(|l| l.automation_server_allowed(server, roots.allowed_servers())),
+        }
+    }
+
     /// The team list of the server in Preferences, as asked last: `None` when it wasn't asked (or
     /// Preferences name another server now).
     pub fn team(&self) -> Option<&Team> {
-        self.live.team.as_ref().filter(|t| same_server(&t.server, &self.prefs.publish_server))
+        self.team_for(&self.prefs.publish_server)
     }
 
-    /// The team list as `collab.files` gives it.
-    pub(crate) fn team_json(&self) -> Value {
-        let Some(t) = self.team() else { return Value::Null };
+    /// The team list of `server`, as asked last: `None` when another server's was asked since.
+    pub(crate) fn team_for(&self, server: &str) -> Option<&Team> {
+        self.live.team.as_ref().filter(|t| same_server(&t.server, server))
+    }
+
+    /// The team list as `collab.files` gives it, of `server` or of the one in Preferences.
+    pub(crate) fn team_json(&self, server: Option<&str>) -> Value {
+        let Some(t) = server.map_or_else(|| self.team(), |s| self.team_for(s)) else { return Value::Null };
         let (state, reason, web, files) = match &t.list {
             TeamList::Files { web, files } => ("listed", None, Some(web.as_str()).filter(|w| !w.is_empty()), files.as_slice()),
             TeamList::None => ("none", None, None, &[][..]),

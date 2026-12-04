@@ -453,6 +453,12 @@ pub trait LiveLink: Send {
     fn automation_join_allowed(&self, _link: &str, _allowed_servers: &[String]) -> bool {
         false
     }
+    /// Whether `server` (a plain `ws(s)://` address, no query) is within one of the automation
+    /// allowlist's servers. This is the comparison `automation_join_allowed` makes for an invite's
+    /// server, so a join and a team list request agree on what is allowed.
+    fn automation_server_allowed(&self, _server: &str, _allowed_servers: &[String]) -> bool {
+        false
+    }
     /// Start hosting session `session` for `opts.doc`.
     fn host(&mut self, session: SessionId, opts: HostOptions) -> std::result::Result<SessionInfo, String>;
     /// Start joining the session behind an invite link, as session `session`. Errors are for

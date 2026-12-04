@@ -7,7 +7,7 @@
 
 use figcraft_collab::message::{MAX_TEAM, TeamFile};
 
-use super::{Access, AdminReply, Entry, LINKS, NewLink, OpenFile, Store, TeamToken, new_link, now, write_json};
+use super::{Access, AdminReply, Entry, LINKS, NewLink, OpenFile, Store, TeamScope, TeamToken, new_link, now, write_json};
 
 /// What a server without a team list answers.
 pub const NO_TEAM: &str = "this server keeps no team list (its operator can turn one on with team_files)";
@@ -25,12 +25,18 @@ fn shared(entry: &Entry) -> bool {
     entry.links.iter().any(|l| l.team.is_none() && l.code.is_some())
 }
 
+/// Whether the team list has `entry`: every file under [`TeamScope::All`], else the shared ones.
+fn listed(scope: TeamScope, entry: &Entry) -> bool {
+    scope == TeamScope::All || shared(entry)
+}
+
 impl Store {
     /// The files shared now, most recently changed first (at most [`MAX_TEAM`]).
     pub(super) fn team(&self, open: &dyn Fn(&str) -> Option<OpenFile>) -> AdminReply {
         let Some(access) = self.cfg.hosting.team else { return AdminReply::Failed { reason: NO_TEAM.into() } };
+        let scope = self.cfg.hosting.team_scope;
         let mut files: Vec<TeamFile> =
-            self.files.iter().filter(|(_, e)| shared(e)).map(|(id, e)| TeamFile { file: self.info(id, e, open(id)), access }).collect();
+            self.files.iter().filter(|(_, e)| listed(scope, e)).map(|(id, e)| TeamFile { file: self.info(id, e, open(id)), access }).collect();
         files.sort_by(|a, b| b.file.updated.cmp(&a.file.updated).then_with(|| a.file.name.cmp(&b.file.name)));
         files.truncate(MAX_TEAM);
         AdminReply::Team { web: self.cfg.hosting.web.clone(), files }
@@ -42,8 +48,9 @@ impl Store {
     pub(super) fn team_link(&mut self, file: &str) -> Result<NewLink, String> {
         let access = self.cfg.hosting.team.ok_or(NO_TEAM)?;
         let max = self.cfg.max_links;
+        let scope = self.cfg.hosting.team_scope;
         let path = self.dir(file).join(LINKS);
-        let entry = self.files.get_mut(file).filter(|e| shared(e)).ok_or(NOT_SHARED)?;
+        let entry = self.files.get_mut(file).filter(|e| listed(scope, e)).ok_or(NOT_SHARED)?;
         let made = entry.links.iter().find_map(|l| match &l.team {
             Some(TeamToken(token)) if l.access == access => Some(NewLink { link: l.info(file), token: token.clone() }),
             _ => None,
@@ -93,8 +100,9 @@ impl Store {
     /// `file` stopped being shared (a link was revoked): revoke its team links too. The ids
     /// revoked (whoever joined with them is disconnected); none while it is still shared.
     pub(super) fn team_unshared(&mut self, file: &str) -> Vec<String> {
+        let scope = self.cfg.hosting.team_scope;
         let path = self.dir(file).join(LINKS);
-        let Some(entry) = self.files.get_mut(file).filter(|e| !shared(e)) else { return Vec::new() };
+        let Some(entry) = self.files.get_mut(file).filter(|e| !listed(scope, e)) else { return Vec::new() };
         let gone: Vec<String> = entry.links.iter().filter(|l| l.team.is_some()).map(|l| l.id.clone()).collect();
         if gone.is_empty() {
             return gone;
@@ -113,7 +121,8 @@ impl Store {
 }
 
 /// Whether link `at` of `entry` lets people in, on a server whose team list gives `team`: a team
-/// link only while the list is on with its access and the file is shared; any other link always.
-pub(super) fn team_admits(team: Option<Access>, entry: &Entry, at: usize) -> bool {
-    entry.links.get(at).is_some_and(|l| l.team.is_none() || (team == Some(l.access) && shared(entry)))
+/// link only while the list is on with its access and the file is listed (shared, or any file under
+/// `scope` all); any other link always.
+pub(super) fn team_admits(team: Option<Access>, scope: TeamScope, entry: &Entry, at: usize) -> bool {
+    entry.links.get(at).is_some_and(|l| l.team.is_none() || (team == Some(l.access) && listed(scope, entry)))
 }

@@ -123,7 +123,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   (`\Device\…`, `\??\…`, `\GLOBAL??\…`) is refused as a device path, and so is a name that ends in a period or a space, in a
   path or as a link's target, since Windows trims it where it looks a name up.
 - **The network:** confined calls cannot reach a FigCraft or plugin server, except for headless
-  MCP's `collab.join` to a server explicitly allowed with `--automation-allow-server` (below).
+  MCP's `collab.join` and team list request (`collab.files {refresh: true, server}`) to a server
+  explicitly allowed with `--automation-allow-server` (below).
   Hosting, publishing and sharing a file (`collab.host`, `collab.publish`, `collab.share` …), team
   libraries on a server (`library.check` refuses, and `library.updates` / `library.list` report the
   refusal for each instead of the last version fetched) and plugin directories remain refused with
@@ -136,7 +137,9 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   `--automation-allow-server wss://figcraft.example.com/` flags. Each URL must be a `ws://` or
   `wss://` server address with no query or key. A join link is accepted only when its parsed
   scheme, host and port match an allowed server and its path is within that server's path prefix.
-  The only newly permitted network operation is `collab.join` to such a server. Hosting, publishing
+  The only newly permitted network operations are `collab.join` to such a server (a team file's
+  secretless `team=1` link included) and the team list request `collab.files {refresh: true,
+  server}` (or the server in Preferences) to it: the list shows the files to join. Hosting, publishing
   a new file, team libraries and plugin directories remain blocked; the server's administrative
   key is not needed or accepted in the allowlist. Without this flag the network remains blocked,
   as before.
@@ -1804,9 +1807,9 @@ only: a host stops hosting it, a guest leaves it.
   server says about its hosting, before publishing (`open`: no key needed; `idleDays`: how long
   files published without the key are kept unopened, null when they are kept). A server older
   than open hosting is reported as taking files only with its key.
-- `collab.files {refresh?}` → `{files: [{server, host, file, name, created, opened, shared, code,
+- `collab.files {refresh?, server?}` → `{files: [{server, host, file, name, created, opened, shared, code,
   viewCode, state, expires, session, document, hasOwnerToken}], problems: [{server, host, state,
-  reason}], max}`: **your online files**, the files this session (or, attached, the app with its
+  reason}], max, team}`: **your online files**, the files this session (or, attached, the app with its
   saved preferences) put on a server without the server's key, most recently opened first. `file`
   is the id the other commands take; `shared` says whether others get in now, with `code` /
   `viewCode` to hand out; `session` and `document` name the session and open document a file is
@@ -1815,7 +1818,18 @@ only: a host stops hosting it, a guest leaves it.
   `"online"`, or `"gone"` (removed, or expired unopened); a name changed elsewhere and links
   revoked elsewhere are taken over. A server that can't be reached, or is older than the request,
   is listed in `problems` (`state: "offline"` with the `reason`, or `"unsupported"`) and its
-  files stay as they were. **Owner tokens and your own links are never in the result**
+  files stay as they were. `refresh: true` also asks the server in Preferences, or `server` (a
+  `ws://` or `wss://` address without a query, else the call is refused), for its **team list**,
+  returned as `team` (`{server, host, state: "listed" | "none" | "offline", reason, web, files:
+  [{file, name, updated, people, access, link, webLink}]}`, or null when not asked yet). A listed
+  file's `link` is secretless (`figcraft://join?server=…&file=…&team=1`): `collab.join {link}`
+  opens it. Without `refresh`, `server` only picks which team list, asked earlier, is shown (null
+  when that server's wasn't asked last). Confined to automation roots the team list is asked only
+  of a server allowed with `--automation-allow-server`; for any other server `team` stays null,
+  with no request sent and no error. When that server is allowed, the files' own `refresh` check
+  stays off the network and lists each recorded file's server in `problems` as `offline` (the
+  network-refused reason); when it is not, `refresh: true` fails with that reason as before.
+  **Owner tokens and your own links are never in the result**
   (`hasOwnerToken: true` stands for the token); they are kept with the preferences. The headless
   session keeps its list only while it runs: note `published.owner` from `collab.peers` if a file
   must be managed after it ends.

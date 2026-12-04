@@ -42,6 +42,9 @@ struct Script {
 struct Link(Arc<Mutex<Script>>);
 
 impl LiveLink for Link {
+    fn automation_server_allowed(&self, server: &str, allowed_servers: &[String]) -> bool {
+        allowed_servers.iter().any(|allowed| server.starts_with(allowed.as_str()))
+    }
     fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
         Err("not in this test".into())
     }
@@ -568,6 +571,112 @@ fn the_new_commands_survive_junk_with_files_recorded() {
             }
         }
     }
+}
+
+/// `collab.files {server}` names a plain `ws(s)://` address: other schemes, a query (it could hold a
+/// key) and a non-string are refused, nothing is asked.
+#[test]
+fn files_refuses_a_server_that_is_not_a_plain_ws_address() {
+    for server in [json!("http://share.example/"), json!("ftp://share.example/"), json!("share.example"), json!("wss://share.example/?key=KeyKeyKeyKeyKeyKeyKey0"), json!("wss://share.example/?")] {
+        let (mut s, script) = with_prefs(Prefs::default());
+        let e = err(&mut s, "collab.files", json!({"refresh": true, "server": server}));
+        assert!(e.contains("collab.files"), "{server}: {e}");
+        assert!(script.lock().unwrap().hosting.is_empty(), "{server}: nothing was asked");
+    }
+}
+
+const ALLOWED: &str = "wss://team.example/";
+
+/// Confined with files recorded and no server allowed, a refresh fails as it always did.
+#[test]
+fn confined_refresh_without_an_allowed_server_is_refused() {
+    let dir = std::env::temp_dir().join(format!("figcraft-team-refuse-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = Arc::new(crate::file_access::Roots::new(&[], &[dir.to_string_lossy().into_owned()]).unwrap());
+    let prefs: Prefs = serde_json::from_value(json!({"online_files": [record(SERVER, "a", 9)]})).unwrap();
+    let (mut s, script) = with_prefs(prefs);
+    crate::file_access::confined(Some(&roots), || {
+        let e = err(&mut s, "collab.files", json!({"refresh": true}));
+        assert!(e.contains(crate::file_access::NETWORK_REFUSED), "{e}");
+        assert!(script.lock().unwrap().hosting.is_empty());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The scheme of `server` compares without case.
+#[test]
+fn files_accepts_an_upper_case_scheme() {
+    let (mut s, _) = with_prefs(Prefs::default());
+    assert!(s.execute("collab.files", &json!({"refresh": true, "server": "WSS://share.example/"})).is_ok());
+    assert!(s.execute("collab.files", &json!({"server": "Ws://share.example/"})).is_ok());
+}
+
+fn team_requests(script: &Arc<Mutex<Script>>) -> Vec<String> {
+    let s = script.lock().unwrap();
+    s.hosting.iter().filter(|h| matches!(h.3, Some(Admin::Team))).map(|h| h.0.clone()).collect()
+}
+
+/// Confined to automation roots, the team list is asked only of a server `--automation-allow-server`
+/// names, and nothing else reaches the network; unconfined, `server` overrides Preferences.
+#[test]
+fn confined_files_ask_the_team_list_of_an_allowed_server_only() {
+    let dir = std::env::temp_dir().join(format!("figcraft-team-allow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = Arc::new(crate::file_access::Roots::new(&[], &[dir.to_string_lossy().into_owned()]).unwrap().with_allowed_servers(vec![ALLOWED.into()]));
+    // With files recorded, so a refresh that touched the network would show.
+    let prefs: Prefs = serde_json::from_value(json!({"online_files": [record(SERVER, "a", 9)]})).unwrap();
+    let (mut s, script) = with_prefs(prefs);
+    crate::file_access::confined(Some(&roots), || {
+        let v = ex(&mut s, "collab.files", json!({"refresh": true, "server": ALLOWED}));
+        assert_eq!(team_requests(&script), vec![ALLOWED.to_string()]);
+        assert_eq!(v["team"]["server"], ALLOWED);
+        // The owned-files check stayed off the network and says so for the recorded server.
+        let problems = v["problems"].as_array().unwrap();
+        assert_eq!(problems.len(), 1, "{v}");
+        assert_eq!(problems[0]["server"], SERVER);
+        assert_eq!(problems[0]["state"], "offline");
+        assert_eq!(problems[0]["reason"], crate::file_access::NETWORK_REFUSED);
+        script.lock().unwrap().hosting.clear();
+
+        // Not allowed (with files recorded): the refresh is refused, as it always was.
+        for p in [json!({"refresh": true, "server": "wss://elsewhere.example/"}), json!({"refresh": true})] {
+            assert!(err(&mut s, "collab.files", p).contains(crate::file_access::NETWORK_REFUSED));
+        }
+        assert!(script.lock().unwrap().hosting.is_empty(), "no request left for a server that isn't allowed");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Unconfined: the server asked is the one named; without refresh `server` only picks the cached list.
+    let (mut s, script) = with_prefs(Prefs::default());
+    let v = ex(&mut s, "collab.files", json!({"refresh": true, "server": "wss://elsewhere.example/"}));
+    assert_eq!(team_requests(&script), vec!["wss://elsewhere.example/".to_string()]);
+    assert_eq!(v["team"]["server"], "wss://elsewhere.example/");
+    assert!(ex(&mut s, "collab.files", json!({"server": "wss://elsewhere.example"}))["team"].is_object());
+    assert!(ex(&mut s, "collab.files", json!({"server": ALLOWED}))["team"].is_null());
+    assert_eq!(team_requests(&script).len(), 1, "no refresh, no request");
+}
+
+/// Under roots the link takes one request, the team list of an allowed server: any other request
+/// stays refused, an allowed server or not.
+#[test]
+fn confined_net_lets_only_the_team_list_of_an_allowed_server_through() {
+    use crate::live::NetRequest;
+    let roots = Arc::new(crate::file_access::Roots::new(&[], &[]).unwrap().with_allowed_servers(vec![ALLOWED.into()]));
+    let (mut s, script) = with_prefs(Prefs::default());
+    let hosting = |server: &str, req: Option<Admin>| NetRequest::Hosting { server: server.into(), file: String::new(), owner: String::new(), req };
+    crate::file_access::confined(Some(&roots), || {
+        assert!(s.net(hosting(ALLOWED, Some(Admin::Team))).is_ok());
+        for req in [
+            hosting("wss://elsewhere.example/", Some(Admin::Team)),
+            hosting(ALLOWED, Some(Admin::Remove { file: "a".into() })),
+            hosting(ALLOWED, Some(Admin::Owned { files: Vec::new() })),
+            hosting(ALLOWED, None),
+        ] {
+            let e = s.net(req).unwrap_err().to_string();
+            assert!(e.contains(crate::file_access::NETWORK_REFUSED), "{e}");
+        }
+    });
+    assert_eq!(script.lock().unwrap().hosting.len(), 1, "only the team list went out");
 }
 
 /// The record type itself: what `Debug` prints.

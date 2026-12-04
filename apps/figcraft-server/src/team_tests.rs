@@ -5,8 +5,10 @@
 //! or changing its access, refuses the old team links at once.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use figcraft_collab::message::{Access, Admin, AdminReply, ClientMsg, OpenHosting, PROTOCOL, ResolveTeam, ServerMsg, TeamFile};
+use figcraft_collab_net::{Endpoint, NetLimits, manage};
 use figcraft_engine::live::Status;
 use serde_json::{Value, json};
 
@@ -97,6 +99,92 @@ fn there_is_no_team_list_unless_the_operator_turns_it_on() {
         assert!(Config { web_url: bad.into(), ..config(dir.path()) }.check().is_err(), "web_url = {bad:?} is refused");
     }
     assert!(team(dir.path(), " View ").check().is_ok());
+}
+
+#[test]
+fn team_scope_is_shared_or_all() {
+    let dir = TempDir::new("team-scope-check");
+    assert!(config(dir.path()).check().is_ok());
+    assert!(Config { team_scope: " All ".into(), ..team(dir.path(), "edit") }.check().is_ok());
+    assert!(Config { team_scope: "Shared".into(), ..team(dir.path(), "edit") }.check().is_ok());
+    let e = Config { team_scope: "everything".into(), ..team(dir.path(), "edit") }.check().unwrap_err();
+    assert_eq!(e, "`team_scope` is \"shared\" or \"all\"");
+}
+
+#[test]
+fn open_publish_with_scope_all_warns_that_every_file_is_listed() {
+    let dir = TempDir::new("team-scope-warn");
+    let all = Config { team_scope: "all".into(), ..team(dir.path(), "edit") };
+    assert!(all.warnings().iter().any(|w| w.contains("team_scope") && w.contains("open_publish")), "{:?}", all.warnings());
+    let shared = team(dir.path(), "edit");
+    assert!(!shared.warnings().iter().any(|w| w.contains("team_scope")), "{:?}", shared.warnings());
+}
+
+#[test]
+fn with_scope_all_revoking_the_code_link_leaves_the_team_link_and_its_members() {
+    let dir = TempDir::new("team-scope-all-revoke");
+    let server = crate::start(&Config { team_scope: "all".into(), ..team(dir.path(), "edit") }).unwrap();
+    let addr = server.addr();
+    let (mut a, file) = share(addr, "Homepage");
+    let token = team_link(addr, &file).unwrap();
+    let mut b = join(&invite(addr, &file, &token), "Bob");
+    pump(&mut [&mut a, &mut b], "Bob in by the team link", |s| live(s[1]));
+    // The operator revokes the link the file was shared with (not the team link).
+    let key = crate::test_util::key(dir.path());
+    let ep = Endpoint::plain(addr.to_string());
+    let links = manage::request(&ep, &key, vec![Admin::Links { file: file.clone() }], &NetLimits::default(), Duration::from_secs(5)).unwrap();
+    let Some(AdminReply::Links(links)) = links.into_iter().next() else { panic!("no links") };
+    let team_id = links.iter().find(|l| l.label.starts_with("Team")).map(|l| l.id.clone()).expect("a team link");
+    let other: Vec<_> = links.into_iter().filter(|l| l.id != team_id).collect();
+    assert!(!other.is_empty(), "the file has a link besides the team's");
+    for l in other {
+        let done = manage::request(&ep, &key, vec![Admin::Revoke { file: file.clone(), link: l.id }], &NetLimits::default(), Duration::from_secs(5)).unwrap();
+        assert_eq!(done.into_iter().next(), Some(AdminReply::Done));
+    }
+    // Bob stays in; a new member still joins by the team link; the file is still listed.
+    let before = layers(&b);
+    let mut c = join(&invite(addr, &file, &token), "Cy");
+    pump(&mut [&mut b, &mut c], "Cy in by the team link", |s| live(s[1]));
+    ex(&mut c, "shape.ellipse", json!({"x": 80, "y": 10, "width": 30, "height": 30}));
+    pump(&mut [&mut b, &mut c], "Cy's ellipse at Bob's", |s| live(s[0]) && layers(s[0]) == before + 1);
+    assert_eq!(listed(addr).1.iter().map(|f| f.file.id.clone()).collect::<Vec<_>>(), vec![file]);
+}
+
+#[test]
+fn by_default_a_file_published_with_the_key_is_not_listed_nor_given_a_team_link() {
+    let dir = TempDir::new("team-scope-shared");
+    let server = crate::start(&team(dir.path(), "edit")).unwrap();
+    let addr = server.addr();
+    let mut c = session("Cy");
+    let unshared = publish(&mut c, dir.path(), addr).file;
+    assert!(listed(addr).1.is_empty());
+    assert!(team_link(addr, &unshared).is_err_and(|e| e == NOT_SHARED));
+}
+
+#[test]
+fn with_scope_all_every_hosted_file_is_listed_and_joins_by_team_link() {
+    let dir = TempDir::new("team-scope-all");
+    let all = || Config { team_scope: "all".into(), ..team(dir.path(), "edit") };
+    let mut server = crate::start(&all()).unwrap();
+    let addr = server.addr();
+    let mut c = session("Cy");
+    let unshared = publish(&mut c, dir.path(), addr).file;
+    let ids: Vec<String> = listed(addr).1.into_iter().map(|f| f.file.id).collect();
+    assert_eq!(ids, vec![unshared.clone()]);
+    let token = team_link(addr, &unshared).unwrap();
+    let mut b = join(&format!("figcraft://join?host={addr}&file={unshared}&team=1"), "Bob");
+    pump(&mut [&mut c, &mut b], "Bob in by the team list", |s| live(s[1]));
+    assert_eq!(b.live_summary()["access"], "edit");
+    drop(b);
+    drop(c);
+    server.stop();
+    // Back to shared: the team link is refused, the file is off the list.
+    let server = crate::start(&team(dir.path(), "edit")).unwrap();
+    let addr = server.addr();
+    assert!(listed(addr).1.is_empty());
+    let mut d = join(&invite(addr, &unshared, &token), "Di");
+    pump(&mut [&mut d], "the team link refused", |s| refused(s[0]));
+    assert!(team_link(addr, &unshared).is_err_and(|e| e == NOT_SHARED));
 }
 
 #[test]

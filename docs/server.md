@@ -177,8 +177,14 @@ someone in, so keep it off on a server open to anyone.
 
 - **What is listed.** A file is on the list while a link of its own has a join code: **Share ▸
   Start sharing** puts it there (the app makes such links), **Stop sharing** takes it off. Files
-  only published, or shared with links that have no code, aren't listed. The list names each file,
+  only published, or shared with links that have no code, aren't listed (unless `team_scope` is
+  `"all"`, below). The list names each file,
   when it last changed and how many people are in it, most recently changed first (at most 500).
+- **Listing every file.** With `team_scope = "all"` (the default is `"shared"`) the list has every
+  file the server hosts, including the ones published with the server key, which have no join-code
+  links; they get team links the same way. Meant for a private or tailnet server: anyone who can
+  reach the server with team access sees and opens every file. Setting it back to `"shared"`
+  refuses the team links of files that aren't shared at once.
 - **In the app.** Home ▸ Online asks the server in **Preferences ▸ Server for online sharing** for
   its list each time it opens (not the public server FigCraft ships with, which keeps none) and
   shows it below your own online files, under **Shared by your team on …**. Clicking a row joins
@@ -372,6 +378,7 @@ are errors):
 | `publishes_per_hour` | 10 | Open: files an address may publish without the key an hour |
 | `messages_per_second` | 200 | Open: messages an address may send a second (a burst of four seconds' worth) |
 | `team_files` | (none) | The [team list](#the-team-list): everyone who reaches the server sees the files shared from it now and opens them with this access, `edit`, `comment` or `view` |
+| `team_scope` | `shared` | Which files the team list has: `shared` (the ones shared from the app) or `all` (every hosted file, key-published ones too; for a private server) |
 | `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links point there |
 
 With `listen` on every interface (`0.0.0.0`) and no `public_url`, links name this machine's

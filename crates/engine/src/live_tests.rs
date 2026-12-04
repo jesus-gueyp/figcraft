@@ -45,6 +45,10 @@ impl LiveLink for Mock {
         self.0.lock().unwrap().automation_join_allowed && allowed_servers.iter().any(|server| link.contains(server))
     }
 
+    fn automation_server_allowed(&self, server: &str, allowed_servers: &[String]) -> bool {
+        self.0.lock().unwrap().automation_join_allowed && allowed_servers.iter().any(|allowed| server.starts_with(allowed.as_str()))
+    }
+
     fn host(&mut self, session: u64, opts: HostOptions) -> Result<SessionInfo, String> {
         let mut s = self.0.lock().unwrap();
         s.session = session;

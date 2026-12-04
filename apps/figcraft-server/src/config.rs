@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::abuse::AbuseConfig;
 use crate::directory::DirectoryConfig;
-use crate::store::{HostingConfig, StoreConfig};
+use crate::store::{HostingConfig, StoreConfig, TeamScope};
 
 /// The port the server listens on unless told otherwise (the app's sessions try it first too).
 pub const DEFAULT_PORT: u16 = figcraft_collab_net::DEFAULT_PORT;
@@ -77,6 +77,11 @@ pub struct Config {
     /// theirs has a join code) and opens them with this access, `"edit"`, `"comment"` or `"view"`.
     /// Empty (the default): no team list. Only for a server just your team reaches.
     pub team_files: String,
+    /// Which files the team list has: `"shared"` (the default) the ones shared from the app (a
+    /// link of theirs has a join code), `"all"` every file the server hosts, those published with
+    /// the key too. `"all"` is for a private server: whoever reaches it with team access sees and
+    /// opens every file.
+    pub team_scope: String,
     /// Where the browser build is served for this server (`https://figcraft.example.com/app/`): the
     /// team list's browser links point there. Empty: none.
     pub web_url: String,
@@ -112,6 +117,7 @@ impl Default for Config {
             publishes_per_hour: 10,
             messages_per_second: 200,
             team_files: String::new(),
+            team_scope: "shared".into(),
             web_url: String::new(),
         }
     }
@@ -183,6 +189,9 @@ impl Config {
                 "open_publish is on without trusted_proxy: behind a reverse proxy every client counts as the proxy's address, so one person's limits stop everyone; set trusted_proxy = \"127.0.0.1\"".into(),
             );
         }
+        if self.team().ok().flatten().is_some() && self.scope().is_ok_and(|s| s == TeamScope::All) {
+            out.push("open_publish is on with team_scope = \"all\": anyone may publish, and every published file is listed to whoever has team access; keep team_scope = \"shared\" on a public server".into());
+        }
         if self.idle_days == 0.0 {
             out.push("open_publish is on with idle_days = 0: files published without the key are never deleted".into());
         }
@@ -202,6 +211,15 @@ impl Config {
             return Ok(None);
         }
         Access::parse(t).map(Some).ok_or_else(|| "`team_files` is \"edit\", \"comment\" or \"view\" (empty: no team list)".to_string())
+    }
+
+    /// Which files the team list has.
+    pub fn scope(&self) -> Result<TeamScope, String> {
+        match self.team_scope.trim().to_ascii_lowercase().as_str() {
+            "shared" => Ok(TeamScope::Shared),
+            "all" => Ok(TeamScope::All),
+            _ => Err("`team_scope` is \"shared\" or \"all\"".to_string()),
+        }
     }
 
     /// The browser build's address for the team list's links, when set: an `https://` (or
@@ -227,6 +245,7 @@ impl Config {
         self.public()?;
         self.proxy()?;
         self.team()?;
+        self.scope()?;
         self.web()?;
         if !self.idle_days.is_finite() || !(0.0..=3650.0).contains(&self.idle_days) {
             return Err("`idle_days` must be from 0 to 3650".into());
@@ -296,6 +315,7 @@ impl Config {
                 max_bytes_per_ip: mib(self.max_mb_per_ip),
                 // `check` refused anything else before the store is made.
                 team: self.team().ok().flatten(),
+                team_scope: self.scope().unwrap_or_default(),
                 web: self.web().unwrap_or_default(),
                 abuse: AbuseConfig {
                     open: self.open_publish,
