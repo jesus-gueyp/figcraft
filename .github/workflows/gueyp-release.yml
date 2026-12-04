@@ -1,12 +1,12 @@
-# Team builds of the pos-parity fork, built with the craft-libs fork beside it: Linux (AppImage +
+# Team builds of the gueyp-parity fork, built with the craft-libs fork beside it: Linux (AppImage +
 # tar.gz, x86_64 and aarch64) and macOS (DMG + CLI zip, Apple Silicon, ad-hoc signed).
-# A tag `pos-*` (e.g. pos-0.19.0-20261204.1) publishes them as the latest GitHub release;
+# A tag `gueyp-*` (e.g. gueyp-0.19.0-20261204) publishes them as the latest GitHub release;
 # a manual run only builds them (download from the run's artifacts).
-name: pos-release
+name: gueyp-release
 on:
   workflow_dispatch:
   push:
-    tags: ['pos-*']
+    tags: ['gueyp-*']
 permissions:
   contents: read
 jobs:
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: jesus-gueyp/craft-libs
-          ref: pos-parity
+          ref: gueyp-parity
           path: craft-libs
       - name: System packages
         run: |
@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: jesus-gueyp/craft-libs
-          ref: pos-parity
+          ref: gueyp-parity
           path: craft-libs
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -85,7 +85,7 @@ jobs:
           retention-days: 14
 
   release:
-    if: startsWith(github.ref, 'refs/tags/pos-')
+    if: startsWith(github.ref, 'refs/tags/gueyp-')
     needs: [linux, macos]
     runs-on: ubuntu-22.04
     permissions:
@@ -102,5 +102,5 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           version=$(ls assets/figcraft-*-macos-aarch64.dmg | sed -E 's/.*figcraft-(.*)-macos-aarch64\.dmg/\1/')
-          { sed "s/<version>/$version/g" .github/pos-release-notes.md; echo; echo "Built from $GITHUB_SHA."; } > notes.md
+          { sed "s/<version>/$version/g" .github/gueyp-release-notes.md; echo; echo "Built from $GITHUB_SHA."; } > notes.md
           gh release create "$TAG" assets/* --title "FigCraft $version ($TAG)" --notes-file notes.md --latest

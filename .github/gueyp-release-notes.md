@@ -1,4 +1,4 @@
-FigCraft built from the `pos-parity` branch of this fork.
+FigCraft built from the `gueyp-parity` branch of this fork.
 
 ## Downloads
 | System | File |
