@@ -492,6 +492,7 @@ fn align_flow_lines(items: &[Item], extents: &mut [(f64, f64)], al: &AutoLayout,
 /// size; the frame's insets and its min/max come on top. `None` for what has no flow to measure
 /// (a leaf, a grid) or wraps, which keep counting with their min only.
 fn hug_extent(doc: &Document, id: NodeId, vertical: bool) -> Option<f64> {
+    let _nested = Nested::enter()?;
     let node = doc.node(id)?;
     let al = node.layout.as_ref().filter(|al| al.mode != LayoutMode::Grid && !al.wrap)?;
     let along = (al.mode == LayoutMode::Vertical) == vertical;

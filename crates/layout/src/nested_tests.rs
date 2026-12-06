@@ -530,3 +530,26 @@ fn hug_line_counts_a_fill_cross_auto_layout_child_with_its_content_size() {
     assert_eq!(size(&d, profile), (212.0, 40.0));
     assert_eq!(size(&d, icon), (20.0, 20.0));
 }
+
+#[test]
+fn a_hug_line_measures_deeply_nested_fill_cross_frames_without_running_out_of_stack() {
+    // Thousands of frames filling across inside a frame hugging its height: the content
+    // measure stops at the nesting the layout follows, on a 1 MB stack.
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(|| {
+            let mut d = Document::new("t");
+            let p = page(&d);
+            let b = al(&mut d, p, LayoutMode::Horizontal, (264.0, 10.0), (Sizing::Fixed, Sizing::Hug));
+            let mut parent = b;
+            for _ in 0..5000 {
+                parent = al(&mut d, parent, LayoutMode::Horizontal, (10.0, 10.0), (Sizing::Fill, Sizing::Fill));
+            }
+            rect(&mut d, parent, 40.0, 40.0);
+            layout_frame(&mut d, b, &NoMeasure);
+            assert!(size(&d, b).1.is_finite());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
