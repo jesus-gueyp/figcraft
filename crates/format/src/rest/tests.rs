@@ -690,6 +690,24 @@ fn kitchen_sink() -> Value {
 }
 
 #[test]
+fn a_boolean_with_its_own_size_keeps_it_and_a_group_still_fits() {
+    let kid = json!({"id": "K", "name": "K", "type": "RECTANGLE", "relativeTransform": at(0.0, 0.0), "size": {"x": 16, "y": 16}});
+    let boolean = json!({"id": "B", "name": "Bool", "type": "BOOLEAN_OPERATION", "relativeTransform": at(3.0, 4.0),
+                         "size": {"x": 14.0, "y": 14.0}, "children": [kid.clone()]});
+    let group = json!({"id": "G", "name": "Grp", "type": "GROUP", "relativeTransform": at(3.0, 4.0),
+                       "size": {"x": 14.0, "y": 14.0}, "children": [kid]});
+    let (doc, _) = crate::rest::import_fig(&file(json!([page("Page", json!([boolean.clone(), group.clone()]))])), &no_images).unwrap();
+    let b = named(&doc, "Bool");
+    assert!(close(b.width, 14.0) && close(b.height, 14.0), "{}x{}", b.width, b.height);
+    assert!(close(b.transform.translation().x, 3.0) && close(b.transform.translation().y, 4.0));
+    let g = named(&doc, "Grp");
+    assert!(close(g.width, 16.0) && close(g.height, 16.0), "a group still fits its children");
+    // Outside a .fig import (Sketch writes frame sizes) a boolean still wraps its children.
+    let (plain, _) = one(json!([boolean]));
+    assert!(close(named(&plain, "Bool").width, 16.0));
+}
+
+#[test]
 fn kitchen_sink_imports_cleanly() {
     let (doc, warnings) = imp(&kitchen_sink());
     assert!(doc.validate().is_empty());

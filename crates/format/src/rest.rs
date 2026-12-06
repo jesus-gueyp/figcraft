@@ -583,7 +583,11 @@ impl<'a> Ctx<'a> {
             return;
         }
         let inner = Space { world, frame: if follows { space.frame } else { world } };
-        if follows {
+        // A boolean of a .fig file keeps the size (and position) its JSON carries: Figma's boolean
+        // bounds are not the union of its children's. Other sources (Sketch) write a frame size
+        // that isn't the shape's bounds, so those still fit.
+        let sized_boolean = ty == "BOOLEAN_OPERATION" && self.fig_sources.is_some() && j.get("size").and_then(props::vec2).is_some();
+        if follows && !sized_boolean {
             work.push(Build::Fit(id));
         }
         // Reversed, so the first child comes off the list first.
