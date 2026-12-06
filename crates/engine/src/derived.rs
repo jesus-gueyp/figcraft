@@ -199,18 +199,26 @@ pub(crate) fn only_moved_layers(doc: &mut Document, before: &Document, touched: 
     let mut out = BTreeSet::new();
     for &id in touched {
         let (Some(b), Some(n)) = (before.node_arc(id), doc.node_arc(id)) else { continue };
-        if Arc::ptr_eq(b, n) || b.transform == n.transform {
-            continue;
-        }
         let copied = |n: &Node| matches!(n.kind, figcraft_doc::NodeKind::Component { .. } | figcraft_doc::NodeKind::Instance { .. });
-        if std::iter::successors(Some(&**n), |n| n.parent.and_then(|p| doc.node(p))).any(copied) {
+        // A main component's root that only moved (to another place or parent, as into the
+        // library store) changes nothing its instances copy: they keep what they stored.
+        let main_root = matches!(n.kind, figcraft_doc::NodeKind::Component { .. } | figcraft_doc::NodeKind::ComponentSet { .. })
+            && !std::iter::successors(n.parent.and_then(|p| doc.node(p)), |a| a.parent.and_then(|p| doc.node(p))).any(copied)
+            && !std::iter::successors(b.parent.and_then(|p| before.node(p)), |a| a.parent.and_then(|p| before.node(p))).any(copied);
+        if Arc::ptr_eq(b, n) || (b.transform == n.transform && !(main_root && b.parent != n.parent)) {
             continue;
         }
-        // Compared with the old transform put back in place (no copy of the layer).
+        if !main_root && std::iter::successors(Some(&**n), |n| n.parent.and_then(|p| doc.node(p))).any(copied) {
+            continue;
+        }
+        // Compared with the old transform (and, for a main's root, parent) put back in place (no
+        // copy of the layer).
         let Some(n) = doc.node_mut(id) else { continue };
         let moved = std::mem::replace(&mut n.transform, b.transform);
+        let parent = if main_root { std::mem::replace(&mut n.parent, b.parent) } else { n.parent };
         let same = *n == **b;
         n.transform = moved;
+        n.parent = parent;
         if same {
             out.insert(id);
         }
@@ -249,16 +257,22 @@ fn affects_layout(before: &Document, doc: &Document, id: NodeId) -> bool {
 
 /// Whether layer `id` only moved (or turned) since `before`: its transform is all that changed of
 /// what [`affects_layout`] looks at, so the layers inside it stay where they are.
+/// A new parent alone doesn't move the layers inside it (the parent's own layout, which runs,
+/// sizes the layer if it must).
 fn moved_only(before: &Document, doc: &Document, id: NodeId) -> bool {
-    before.node(id).zip(doc.node(id)).is_some_and(|(a, b)| !reshaped(a, b))
+    before.node(id).zip(doc.node(id)).is_some_and(|(a, b)| !reshaped_inside(a, b))
 }
 
 /// What [`affects_layout`] looks at, but where the layer sits in its parent.
 fn reshaped(a: &Node, b: &Node) -> bool {
+    a.parent != b.parent || reshaped_inside(a, b)
+}
+
+/// [`reshaped`] without the parent: what can move or resize the layers inside.
+fn reshaped_inside(a: &Node, b: &Node) -> bool {
     a.width != b.width
         || a.height != b.height
         || a.visible != b.visible
-        || a.parent != b.parent
         || a.children != b.children
         || a.layout != b.layout
         || a.child_layout != b.child_layout
