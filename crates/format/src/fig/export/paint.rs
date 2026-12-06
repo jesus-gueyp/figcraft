@@ -15,9 +15,19 @@ impl<'d> Exporter<'d> {
         let mut opacity = f64::from(p.opacity);
         match &p.kind {
             PaintKind::Solid { color: c } => {
-                opacity *= f64::from(c.a);
-                f.extend([("type", e("SOLID")), ("color", color(c.with_alpha(1.0)))]);
-                f.extend(bound.paints.get(&at).map(|a| ("colorVar", a.clone())));
+                let var = bound.paints.get(&at);
+                // Figma caches a bound paint's variable alpha times its own opacity in `opacity`
+                // with `color.a` = 1, which a reader can't split once that product equals another
+                // mode's alpha. Figma never writes a translucent colour on a bound paint, so we do:
+                // `color.a` keeps the resolved alpha and `opacity` the paint's own, and a reader
+                // that sees `color.a` < 1 on a bound paint takes `opacity` as already its own.
+                if var.is_some() && c.a < 1.0 {
+                    f.extend([("type", e("SOLID")), ("color", color(*c))]);
+                } else {
+                    opacity *= f64::from(c.a);
+                    f.extend([("type", e("SOLID")), ("color", color(c.with_alpha(1.0)))]);
+                }
+                f.extend(var.map(|a| ("colorVar", a.clone())));
             }
             PaintKind::Gradient(g) => {
                 let ty = match g.kind {
