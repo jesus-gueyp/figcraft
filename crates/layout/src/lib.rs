@@ -376,6 +376,9 @@ struct Item {
     /// cross size over its main size, so the fixed side follows the filled one. `None` otherwise,
     /// and in a wrapping flow (where a changed cross size would move the next lines).
     locked_cross_per_main: Option<f64>,
+    /// For a child filling the cross axis: the extent its own content takes there (`hug_extent`),
+    /// which counts in a hugging frame's line instead of just its min. `None` otherwise.
+    content_cross: Option<f64>,
 }
 
 impl Item {
@@ -438,10 +441,17 @@ fn flow_line_extents(items: &mut [Item], lines: &[Vec<usize>], gap: f64) -> Vec<
         let in_line = || line.iter().filter_map(|i| items.get(*i));
         let main_used = in_line().map(|item| item.main).sum::<f64>() + gaps;
         let all_fill = in_line().all(|item| item.fill_cross);
-        // A child filling the cross axis takes the line's size, so it only counts with its min
-        // (nothing but fill children keep their own sizes).
+        // A child filling the cross axis takes the line's size, so it only counts with its min and,
+        // when it is an auto layout frame, its content (nothing but fill children keep their own
+        // sizes).
         let cross = in_line()
-            .map(|item| if !item.fill_cross || all_fill { item.base_off + item.cross } else { item.min_cross.unwrap_or(0.0) })
+            .map(|item| {
+                if !item.fill_cross || all_fill {
+                    item.base_off + item.cross
+                } else {
+                    item.min_cross.unwrap_or(0.0).max(item.content_cross.unwrap_or(0.0))
+                }
+            })
             .fold(0.0, f64::max);
         extents.push((main_used, cross));
     }
@@ -474,8 +484,44 @@ fn align_flow_lines(items: &[Item], extents: &mut [(f64, f64)], al: &AutoLayout,
     (offset, cross_gap)
 }
 
+/// The extent along an axis (`vertical`: the height) that an auto layout frame's content takes,
+/// without touching the document. Figma counts a child that fills the cross axis of a hugging
+/// frame's line with this size, then stretches it to the resulting line. A flow along the axis
+/// adds its children and gaps (none for auto gaps), a flow across takes the largest child; a
+/// child that fills the axis counts with its own content (or its min), the others with their
+/// size; the frame's insets and its min/max come on top. `None` for what has no flow to measure
+/// (a leaf, a grid) or wraps, which keep counting with their min only.
+fn hug_extent(doc: &Document, id: NodeId, vertical: bool) -> Option<f64> {
+    let node = doc.node(id)?;
+    let al = node.layout.as_ref().filter(|al| al.mode != LayoutMode::Grid && !al.wrap)?;
+    let along = (al.mode == LayoutMode::Vertical) == vertical;
+    let kids = flow_children(doc, id);
+    let sizes = kids.iter().filter_map(|k| {
+        let kid = doc.node(*k)?;
+        let cl = &kid.child_layout;
+        let (sizing, min) = if vertical { (cl.sizing_v, cl.min_h) } else { (cl.sizing_h, cl.min_w) };
+        if sizing == Sizing::Fill {
+            return Some(hug_extent(doc, *k, vertical).unwrap_or(0.0).max(min.unwrap_or(0.0)));
+        }
+        let (w, h) = outer_size(doc, *k);
+        Some(if vertical { h } else { w })
+    });
+    let content = if along {
+        let gap = if al.main_align.is_auto_gap() { 0.0 } else { finite_or_zero(al.gap) };
+        sizes.clone().sum::<f64>() + gap * kids.len().saturating_sub(1) as f64
+    } else {
+        sizes.fold(0.0, f64::max)
+    };
+    let (pt, pr, pb, pl) = insets(node, al);
+    let cl = &node.child_layout;
+    let (pads, min, max) = if vertical { (pt + pb, cl.min_h, cl.max_h) } else { (pl + pr, cl.min_w, cl.max_w) };
+    Some(clamp_size(content + pads, min, max))
+}
+
 /// Collect the size and sizing constraints of the children in flow order.
-fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool, cross_fill_off: bool, wraps: bool) -> Vec<Item> {
+fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool, hug_cross: bool, wraps: bool) -> Vec<Item> {
+    // Fill across a hugging axis is not offered in a wrapping flow and reads as fixed.
+    let cross_fill_off = hug_cross && wraps;
     let mut items = Vec::with_capacity(kids.len());
     for child in kids {
         let Some(node) = doc.node(*child) else { continue };
@@ -522,6 +568,8 @@ fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool,
             baseline: None,
             base_off: 0.0,
             locked_cross_per_main,
+            // Only a hugging frame's single line measures it (`flow_line_extents`).
+            content_cross: if fill_cross && hug_cross && !wraps { hug_extent(doc, *child, horizontal) } else { None },
         });
     }
     items
@@ -695,7 +743,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     let gap = finite_or_zero(al.gap);
     let auto_gap = al.main_align.is_auto_gap();
     let wraps = al.wrap && !hug_main;
-    let mut items = flow_items(doc, &kids, horizontal, hug_main, hug_cross && wraps, wraps);
+    let mut items = flow_items(doc, &kids, horizontal, hug_main, hug_cross, wraps);
 
     // Fill across a single line of a frame that doesn't hug that axis: the size is the frame's
     // inner cross size, known up front. Resize those children first, so text that wraps (or a

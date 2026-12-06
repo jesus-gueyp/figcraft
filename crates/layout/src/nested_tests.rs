@@ -507,3 +507,26 @@ fn coherent_sizing_rules() {
     assert_eq!(cl(&d, t), (Sizing::Hug, Sizing::Hug));
     assert!(!coherent_sizing(&mut d, NodeId(u64::MAX)));
 }
+
+#[test]
+fn hug_line_counts_a_fill_cross_auto_layout_child_with_its_content_size() {
+    let mut d = Document::new("t");
+    let p = page(&d);
+    // A button hugging its height: padding 12, gap 8, 264 wide.
+    let b = al(&mut d, p, LayoutMode::Horizontal, (264.0, 10.0), (Sizing::Fixed, Sizing::Hug));
+    {
+        let n = d.get_mut(b).unwrap().layout.as_mut().unwrap();
+        n.padding = [12.0; 4];
+        n.gap = 8.0;
+    }
+    // A profile row filling both axes, with a stale height: Figma counts its content (40) in the line.
+    let profile = al(&mut d, b, LayoutMode::Horizontal, (100.0, 20.0), (Sizing::Fill, Sizing::Fill));
+    layout_mut(&mut d, profile).gap = 12.0;
+    rect(&mut d, profile, 40.0, 40.0);
+    rect(&mut d, profile, 160.0, 40.0);
+    let icon = rect(&mut d, b, 20.0, 20.0);
+    layout_frame(&mut d, b, &NoMeasure);
+    assert_eq!(size(&d, b), (264.0, 64.0));
+    assert_eq!(size(&d, profile), (212.0, 40.0));
+    assert_eq!(size(&d, icon), (20.0, 20.0));
+}
